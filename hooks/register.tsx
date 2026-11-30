@@ -1,12 +1,21 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { SmithProject, SmithScript, SmithSettings, SmithStats } from '../types'
+import type {
+  SmithOutcome,
+  SmithProject,
+  SmithRepeat,
+  SmithScript,
+  SmithSessionScript,
+  SmithSettings,
+  SmithStats,
+} from '../types'
 import {
   INDEX_FILE,
   SCRIPTS_DIR,
   bulkSignals,
   clip,
+  describeScript,
   isSignature,
   scriptWritten,
   signatureOf,
@@ -31,6 +40,16 @@ const EMPTY_STATS: SmithStats = { caught: 0, made: 0, runs: 0, bulk: 0, tokensOn
 const settingsAtom = atom({ plugin: 'script-smith', key: 'settings' } as const, DEFAULT_SETTINGS)
 const statsAtom = atom({ plugin: 'script-smith', key: 'stats' } as const, EMPTY_STATS)
 const lastAtom = atom({ plugin: 'script-smith', key: 'last' } as const, null)
+// Change a tag when that value's fields change: an earlier version's value outlives a reload.
+const repeatsAtom = atom({ plugin: 'script-smith', key: 'repeats' } as const, [], { shape: 'repeats-1' })
+const sessionScriptsAtom = atom({ plugin: 'script-smith', key: 'sessionScripts' } as const, [], {
+  shape: 'scripts-1',
+})
+
+/** The details pane the band opens. */
+const PANE = 'script-smith'
+const MAX_REPEATS = 30
+const MAX_SESSION_SCRIPTS = 20
 
 const SETTINGS_KEY = 'settings'
 const PROJECTS_KEY = 'projects'
@@ -46,6 +65,8 @@ const SKIPPED_ORIGINS = new Set(['task-notification', 'scheduled-trigger', 'peer
 
 /** One kind of step being repeated, in one agent's loop. */
 type Run = {
+  /** Its record in the details pane. */
+  id: string
   sig: Signature
   items: Set<string>
   examples: string[]
@@ -166,7 +187,7 @@ function statusText(settings: SmithSettings, stats: SmithStats, project: SmithPr
     `This session: ${stats.caught} repeat${stats.caught === 1 ? '' : 's'} caught, ${stats.bulk} bulk request${stats.bulk === 1 ? '' : 's'} spotted, ${stats.made} script${stats.made === 1 ? '' : 's'} written, ${stats.runs} script run${stats.runs === 1 ? '' : 's'}, ~${kTokens(stats.tokensOnRepeats)} tokens spent on repeated steps`,
     `This project (${cwd || 'unknown folder'}): ${project.scripts.length} script${project.scripts.length === 1 ? '' : 's'} known, ${Object.keys(project.links).length} kind${Object.keys(project.links).length === 1 ? '' : 's'} of step linked to one`,
     `Library: ${SCRIPTS_DIR}/ with ${INDEX_FILE}. Helper: ${BUILDER_TYPE} (Sonnet).`,
-    'Commands: /scripts on · off · nudge · strict · threshold <n> · list · forget · reset',
+    'Commands: /scripts details · on · off · nudge · strict · threshold <n> · list · forget · reset',
   ].join('\n')
 }
 
@@ -179,6 +200,116 @@ function listText(project: SmithProject): string {
     .slice(-15)
     .map(([key, path]) => `- ${key.replace(/^[a-z]+:/, '')} → ${path}`)
   return [`Scripts in this project:`, ...rows, ...(links.length ? ['', 'Repeated steps they took over:', ...links] : [])].join('\n')
+}
+
+/**
+ * Updates the details-pane record of a run of repeated steps, creating it
+ * the first time; `tokens` adds to what it has.
+ */
+async function recordRepeat(
+  $: EngineInterface,
+  run: Run,
+  scope: string,
+  nudgeAt: number,
+  change: { tokens?: number; outcome?: SmithOutcome; script?: string | null } = {},
+): Promise<void> {
+  await update($, repeatsAtom, list => {
+    const old = list.find(r => r.id === run.id)
+    const examples = [...run.items].slice(0, 3).map(x => clip(x, 160))
+    const next: SmithRepeat = {
+      id: run.id,
+      label: run.sig.label,
+      kind: run.sig.kind,
+      where: scope === 'lead' ? 'lead' : 'subagent',
+      count: run.items.size,
+      nudgeAt,
+      tokens: (old?.tokens ?? 0) + (change.tokens ?? 0),
+      examples,
+      firstAt: run.firstAt,
+      lastAt: run.lastAt,
+      outcome: change.outcome ?? old?.outcome ?? 'counting',
+      script: change.script !== undefined ? change.script : (old?.script ?? null),
+    }
+    return [next, ...list.filter(r => r.id !== run.id)].slice(0, MAX_REPEATS)
+  })
+}
+
+/** Marks the repeats a script took over, and records the script for the details pane. */
+async function recordScript(
+  $: EngineInterface,
+  path: string,
+  kind: 'made' | 'run',
+  at: number,
+  tookOver: readonly { id: string; label: string }[],
+): Promise<void> {
+  if (tookOver.length > 0) {
+    const ids = new Set(tookOver.map(t => t.id))
+    await update($, repeatsAtom, list =>
+      list.map(r => (ids.has(r.id) ? { ...r, outcome: 'script' as const, script: path } : r)),
+    )
+  }
+  await update($, sessionScriptsAtom, list => {
+    const old = list.find(s => s.path === path)
+    const labels = [...new Set([...(old?.tookOver ?? []), ...tookOver.map(t => t.label)])]
+    const next: SmithSessionScript = {
+      path,
+      isMade: (old?.isMade ?? false) || kind === 'made',
+      runs: (old?.runs ?? 0) + (kind === 'run' ? 1 : 0),
+      at,
+      tookOver: labels,
+    }
+    return [next, ...list.filter(s => s.path !== path)].slice(0, MAX_SESSION_SCRIPTS)
+  })
+}
+
+async function openDetails($: EngineInterface): Promise<void> {
+  await $.ui.open({ id: PANE, title: 'Scripts: where the work went' })
+}
+
+/** What each script does, from INDEX.md or its own header comment. */
+async function describeAll(
+  $: EngineInterface,
+  cwd: string,
+  scripts: readonly SmithSessionScript[],
+): Promise<Record<string, string | null>> {
+  const readText = async (path: string): Promise<string | null> => {
+    try {
+      if (!(await $.fs.exists(path))) return null
+      const text = await $.fs.read(path)
+      return typeof text === 'string' ? text : null
+    } catch {
+      return null
+    }
+  }
+  const index = cwd ? await readText(`${cwd}/${INDEX_FILE}`) : null
+  const out: Record<string, string | null> = {}
+  for (const s of scripts.slice(0, 10)) {
+    const full = s.path.startsWith('/') || !cwd ? s.path : `${cwd}/${s.path}`
+    out[s.path] = describeScript(s.path, index, null) ?? describeScript(s.path, null, await readText(full))
+  }
+  return out
+}
+
+function outcomeText(r: SmithRepeat): string {
+  switch (r.outcome) {
+    case 'counting':
+      return `not nudged yet (that comes at ${r.nudgeAt})`
+    case 'nudged':
+      return `asked for a script at ${r.nudgeAt}×`
+    case 'nudged-again':
+      return `asked for a script at ${r.nudgeAt}× and again at ${r.nudgeAt * 2}×`
+    case 'pointed':
+      return `pointed to the project's ${r.script ?? 'script'}`
+    case 'script':
+      return `${r.script ?? 'a script'} took it over`
+    case 'refused':
+      return 'more by hand was refused (strict mode)'
+  }
+}
+
+const timeOf = (ms: number): string => {
+  const d = new Date(ms)
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
 }
 
 function runsOf(memory: Memory, scope: string): Map<string, Run> {
@@ -212,13 +343,17 @@ async function onScript(
 
   const pending = setOf(memory.pending, scope)
   const runs = runsOf(memory, scope)
+  const takenOver: { id: string; label: string }[] = []
   for (const key of pending) {
     project.links[key] = path
+    const run = runs.get(key)
+    if (run) takenOver.push({ id: run.id, label: run.sig.label })
     runs.delete(key)
   }
   const tookOver = pending.size
   pending.clear()
   await saveProject($, memory.cwd, project)
+  await recordScript($, path, kind, now, takenOver)
 
   await update($, statsAtom, s => (kind === 'made' ? { ...s, made: s.made + 1 } : { ...s, runs: s.runs + 1 }))
   await note($, kind === 'made' ? `wrote ${path}` : `ran ${path}`)
@@ -241,8 +376,8 @@ export const register: Register = on => {
     memory.cwd = await $.session.cwd()
     await $.command.register({
       name: 'scripts',
-      description: 'Scripts instead of repeated steps: status, this project\'s scripts, nudge or strict, on/off',
-      argumentHint: 'on | off | nudge | strict | threshold <n> | list | forget | reset',
+      description: 'Scripts instead of repeated steps: status, details pane, this project\'s scripts, nudge or strict, on/off',
+      argumentHint: 'details | on | off | nudge | strict | threshold <n> | list | forget | reset',
     })
     await ensureBuilder($, memory)
     return next(e)
@@ -304,6 +439,7 @@ export const register: Register = on => {
       const limit = thresholdFor(sig.kind, settings.threshold)
       if (settings.mode === 'strict' && run && !run.items.has(sig.item) && run.items.size >= limit * 3) {
         await note($, `refused ${sig.label} by hand (strict)`)
+        await recordRepeat($, run, scope, limit, { outcome: 'refused' })
         return { deny: strictDenyText(sig.label, run.items.size) }
       }
     }
@@ -317,7 +453,7 @@ export const register: Register = on => {
 
     const runs = runsOf(memory, scope)
     if (!run) {
-      run = { sig, items: new Set(), examples: [], firstAt: now, lastAt: now, nudges: 0 }
+      run = { id: `${scope}:${sig.key}:${now}`, sig, items: new Set(), examples: [], firstAt: now, lastAt: now, nudges: 0 }
       runs.set(sig.key, run)
     }
     run.lastAt = now
@@ -325,10 +461,12 @@ export const register: Register = on => {
     run.items.add(sig.item)
     if (run.examples.length < 2) run.examples.push(sig.item)
     const count = run.items.size
+    const limit = thresholdFor(sig.kind, settings.threshold)
 
     if (count >= 2) {
       const spent = tokensFor(input, typeof ran.text === 'string' ? ran.text : '')
       await update($, statsAtom, s => ({ ...s, tokensOnRepeats: s.tokensOnRepeats + spent }))
+      await recordRepeat($, run, scope, limit, { tokens: spent })
     }
 
     const add: string[] = []
@@ -341,15 +479,16 @@ export const register: Register = on => {
         pointed.add(sig.key)
         add.push(knownScriptText(sig.label, known))
         await note($, `pointed to ${known}`)
+        await recordRepeat($, run, scope, limit, { outcome: 'pointed', script: known })
       }
     }
 
-    const limit = thresholdFor(sig.kind, settings.threshold)
     const isFirst = count === limit
     const isSecond = count === limit * 2
     if ((isFirst || isSecond) && !add.length) {
       run.nudges += 1
       setOf(memory.pending, scope).add(sig.key)
+      await recordRepeat($, run, scope, limit, { outcome: isSecond ? 'nudged-again' : 'nudged' })
       add.push(nudgeText(sig.label, count, run.examples, isSecond))
       if (isFirst) {
         await update($, statsAtom, s => ({ ...s, caught: s.caught + 1 }))
@@ -408,12 +547,17 @@ export const register: Register = on => {
       }
       case 'list':
         return { text: listText(await loadProject($, memory.cwd)), isTextDisplayOnly: true }
+      case 'details':
+        await openDetails($)
+        return { text: 'Opened the details pane: where the tokens went, each repeat, and what each script does.', isTextDisplayOnly: true }
       case 'forget':
         await saveProject($, memory.cwd, emptyProject())
         message = 'Forgot this project\'s scripts and links. The files in .claude/scripts/ are untouched.'
         break
       case 'reset':
         await update($, statsAtom, () => EMPTY_STATS)
+        await update($, repeatsAtom, () => [])
+        await update($, sessionScriptsAtom, () => [])
         await note($, '')
         message = 'Session stats reset.'
         break
@@ -449,11 +593,87 @@ export const register: Register = on => {
     const last = await read($, lastAtom)
     return (
       <Box>
-        <Text dimColor>
-          🛠 {bandText(stats)}
-          {last ? ` · last: ${clip(last, 50)}` : ''}{' '}
-        </Text>
+        <Button key="smith-band" plain onPress={() => openDetails($)}>
+          <Text dimColor>
+            🛠 {bandText(stats)}
+            {last ? ` · last: ${clip(last, 50)}` : ''}{' '}
+          </Text>
+        </Button>
+        <Button key="smith-details" label="Details" onPress={() => openDetails($)} />
         <Button key="smith-off" label="Off" onPress={() => changeSettings($, s => ({ ...s, enabled: false }))} />
+      </Box>
+    )
+  })
+
+  // The details pane: where the tokens went, each repeat, and what each script does.
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    const { Box, Progress, Text } = $.ui.resolve(e)
+    const stats = await read($, statsAtom)
+    const repeats = await read($, repeatsAtom)
+    const scripts = await read($, sessionScriptsAtom)
+    const about = await describeAll($, memory.cwd, scripts)
+    const width = Math.max(30, e.props.bodyColumns - 2)
+    const total = repeats.reduce((n, r) => n + r.tokens, 0)
+    const byTokens = [...repeats].filter(r => r.tokens > 0).sort((a, b) => b.tokens - a.tokens)
+    const where = (r: SmithRepeat): string => (r.where === 'lead' ? 'by Claude' : 'in a subagent')
+
+    return (
+      <Box flexDirection="column">
+        <Text bold>This session</Text>
+        <Text dimColor>
+          {stats.caught} repeat{stats.caught === 1 ? '' : 's'} caught · {stats.made} script{stats.made === 1 ? '' : 's'} written ·{' '}
+          {stats.runs} script run{stats.runs === 1 ? '' : 's'} · ~{kTokens(stats.tokensOnRepeats)} tokens on steps done again by hand
+        </Text>
+
+        <Text> </Text>
+        <Text bold>Where the tokens went</Text>
+        {byTokens.length === 0 ? (
+          <Text dimColor>No tokens on repeated steps yet: the first of each kind is not counted.</Text>
+        ) : (
+          byTokens.map(r => (
+            <Progress
+              label={clip(`${r.label} · ${r.count}× ${where(r)}`, width - 22)}
+              value={total > 0 ? r.tokens / total : 0}
+              valueText={`~${kTokens(r.tokens)} tokens (${Math.round((r.tokens / Math.max(total, 1)) * 100)}%)`}
+            />
+          ))
+        )}
+
+        <Text> </Text>
+        <Text bold>Repeats caught</Text>
+        {repeats.length === 0 ? (
+          <Text dimColor>Nothing repeated yet.</Text>
+        ) : (
+          repeats.map(r => (
+            <Box flexDirection="column">
+              <Text>
+                {r.label}: {r.count} different item{r.count === 1 ? '' : 's'} {where(r)}, {timeOf(r.firstAt)}
+                {r.lastAt - r.firstAt > 60_000 ? `–${timeOf(r.lastAt)}` : ''}
+              </Text>
+              <Text dimColor>  → {outcomeText(r)}</Text>
+              {r.examples.map(x => (
+                <Text dimColor>    {clip(x, width - 4)}</Text>
+              ))}
+            </Box>
+          ))
+        )}
+
+        <Text> </Text>
+        <Text bold>Scripts</Text>
+        {scripts.length === 0 ? (
+          <Text dimColor>No scripts written or run this session. They go in {SCRIPTS_DIR}/.</Text>
+        ) : (
+          scripts.map(s => (
+            <Box flexDirection="column">
+              <Text>
+                {s.path}: {s.isMade ? 'written this session' : 'from the library'}
+                {s.runs > 0 ? `, ran ${s.runs}×` : ', not run yet'}
+              </Text>
+              <Text dimColor>  {about[s.path] ?? `no description yet: it has no line in ${INDEX_FILE} and no header comment`}</Text>
+              {s.tookOver.length > 0 && <Text dimColor>  took over: {s.tookOver.join(', ')}</Text>}
+            </Box>
+          ))
+        )}
       </Box>
     )
   })

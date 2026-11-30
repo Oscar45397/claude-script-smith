@@ -36,6 +36,42 @@ export type SmithProject = {
   links: Record<string, string>
 }
 
+/** What became of a repeated step: still counting, nudged, pointed to a known script, taken over, or refused. */
+export type SmithOutcome = 'counting' | 'nudged' | 'nudged-again' | 'pointed' | 'script' | 'refused'
+
+/** One run of the same kind of step done by hand this session, for the details pane. */
+export type SmithRepeat = {
+  id: string
+  label: string
+  kind: string
+  /** Who did it: the lead or a subagent. */
+  where: 'lead' | 'subagent'
+  /** Distinct items done by hand. */
+  count: number
+  /** The step count at which the first nudge comes. */
+  nudgeAt: number
+  /** Estimated tokens its by-hand steps took, after the first. */
+  tokens: number
+  /** Up to three of the actual calls, clipped. */
+  examples: string[]
+  firstAt: number
+  lastAt: number
+  outcome: SmithOutcome
+  /** The script that took it over, or that it was pointed to. */
+  script: string | null
+}
+
+/** A library script written or run this session, for the details pane. */
+export type SmithSessionScript = {
+  path: string
+  /** Written or edited this session (not only run). */
+  isMade: boolean
+  runs: number
+  at: number
+  /** Labels of the repeated steps it took over. */
+  tookOver: string[]
+}
+
 declare module 'claude-code' {
   interface PluginState {
     'script-smith': {
@@ -43,6 +79,8 @@ declare module 'claude-code' {
       stats: SmithStats
       /** The last thing the mod did, for the band above the prompt. */
       last: string | null
+      repeats: Shaped<SmithRepeat[]>
+      sessionScripts: Shaped<SmithSessionScript[]>
     }
   }
 }

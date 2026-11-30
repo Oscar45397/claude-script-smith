@@ -73,14 +73,38 @@ export function hostOf(url: string): string {
   return m?.[1] ? m[1].replace(/^www\./, '').toLowerCase() : ''
 }
 
-/** The program a shell segment runs, past `VAR=x` and wrappers, and its arguments. */
+// `VAR=$(cmd` or `VAR=`cmd`: the command a substitution runs starts inside the assignment.
+const SUBSTITUTION = /^[A-Za-z_][A-Za-z0-9_]*=(?:\$\(|`)(.*)$/
+
+/**
+ * The program a shell segment runs, past `VAR=x` and wrappers, and its
+ * arguments. Null when the segment names no program of its own: a
+ * variable (`"$C" plugin ...`), a flag, or a bare grouping.
+ */
 function programOf(segment: string): { program: string; args: string[] } | null {
   const tokens = tokensOf(segment.trim())
   let i = 0
   const at = (n: number): string => tokens[n] ?? ''
-  while (i < tokens.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(at(i)) || WRAPPERS.has(at(i)))) i += 1
+  while (i < tokens.length) {
+    const sub = SUBSTITUTION.exec(at(i))
+    if (sub) {
+      // The substitution's own command is the program: `C=$(ls -d x)` runs ls.
+      const inner = (sub[1] ?? '').replace(/[)`]+$/, '')
+      if (inner) return programFrom(inner, tokens.slice(i + 1))
+      i += 1
+      return i < tokens.length ? programFrom(at(i), tokens.slice(i + 1)) : null
+    }
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(at(i)) || WRAPPERS.has(at(i))) i += 1
+    else break
+  }
   if (i >= tokens.length) return null
-  return { program: baseName(at(i)), args: tokens.slice(i + 1) }
+  return programFrom(at(i), tokens.slice(i + 1))
+}
+
+function programFrom(word: string, args: string[]): { program: string; args: string[] } | null {
+  const program = baseName(word.replace(/^\$\(|^`/, ''))
+  if (!program || /^[-$({]/.test(program) || program.includes('=')) return null
+  return { program, args }
 }
 
 export type BashReading = { signature?: Signature; scriptRun?: string }
@@ -243,3 +267,48 @@ export const tokensFor = (input: Input, resultText: string): number =>
   Math.ceil((JSON.stringify(input).length + resultText.length) / 4) + 60
 
 export const clip = (s: string, n: number): string => (s.length > n ? `${s.slice(0, n - 1)}…` : s)
+
+const DOC_QUOTE = /^("""|''')/
+const DOC_END = /("""|''')$/
+
+/**
+ * What a library script does, in a line: its entry in INDEX.md (the builder
+ * writes "- `name` — what it does — example"), else the comment at its top
+ * (`#`, `//` or `--` lines, or a docstring). Null when neither says.
+ */
+export function describeScript(path: string, index: string | null, source: string | null): string | null {
+  const name = baseName(path)
+  const line = index?.split('\n').find(l => l.includes(name))
+  if (line) {
+    const parts = line.split(/\s+[—–]\s+|\s+-\s+/).map(x => x.trim())
+    const what = parts.find((x, i) => i > 0 && x !== '' && !x.includes(name)) ?? ''
+    const cleaned = what.replace(/`/g, '').trim()
+    if (cleaned) return clip(cleaned, 200)
+  }
+  if (!source) return null
+
+  const said: string[] = []
+  let inDoc = false
+  for (const raw of source.split('\n').slice(0, 40)) {
+    const l = raw.trim()
+    if (inDoc) {
+      const body = l.replace(DOC_END, '').trim()
+      if (body) said.push(body)
+      if (DOC_END.test(l)) break
+      continue
+    }
+    if (l.startsWith('#!') || (l === '' && said.length === 0)) continue
+    if (DOC_QUOTE.test(l)) {
+      const body = l.replace(DOC_QUOTE, '').replace(DOC_END, '').trim()
+      if (body) said.push(body)
+      if (l.length > 3 && DOC_END.test(l)) break
+      inDoc = true
+      continue
+    }
+    const comment = /^(?:#+|\/\/+|--|\/\*+|\*+)\s?(.*?)(?:\s*\*\/)?$/.exec(l)
+    if (!comment || l === '') break
+    if (comment[1]?.trim()) said.push(comment[1].trim())
+  }
+  const text = said.join(' ').replace(/\s+/g, ' ').trim()
+  return text ? clip(text, 200) : null
+}

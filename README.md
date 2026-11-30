@@ -37,13 +37,18 @@ No language is fixed. Claude uses the language the project already uses: a Node 
 - **Spotting repetition while it works**: each tool call gets a signature: the program for shell commands (`yt-dlp`, `ffmpeg`, `whisper`, `gh issue create`, `python convert.py`), the host for web fetches and browsing, the exact edit for edits, the folder and extension for file writes, the tool for MCP calls, and the task for subagents. After 4 distinct items of the same kind (a bit more for writes and fetches), Claude is told, right after the tool result, to switch to a script. Retries of the same call, and exploring, building and testing (`ls`, `grep`, `git`, `npm test`), don't count. Commands that already loop (`for`, `xargs`, `parallel`) count as batched.
 - **Learning for each project**: when a script in `.claude/scripts/` is written or run after a nudge, the mod links that kind of step to that script for this project folder. Next time the same kind of step comes up there, even once, Claude is pointed to the existing script. That is how it gets specific to one codebase over time.
 - **A builder helper**: `script-smith:builder` (Sonnet). It writes and tests the script and adds it to the index while the lead keeps working.
-- **A line above the prompt**: scripts made and run, repeats caught, and the estimated tokens that went to repeated steps, with an Off button.
+- **A line above the prompt**: scripts made and run, repeats caught, and the estimated tokens that went to repeated steps, with Details and Off buttons.
+- **A details pane**: click the line, its Details button, or run `/scripts details`. It shows:
+  - **Where the tokens went**: a bar per repeated step with its share of the tokens spent doing it again by hand.
+  - **Repeats caught**: for each one, the step, how many different items were done by hand and whether by Claude or a subagent, when, what came of it (still counting, asked for a script, pointed to a known script, taken over by a script, or refused in strict mode), and up to three of the actual calls.
+  - **Scripts**: each script written or run this session, what it does (its line in `INDEX.md`, or else the comment at its top), how often it ran, and which repeated steps it took over.
 
 ## Commands
 
 | Command | Does |
 | --- | --- |
 | `/scripts` | Status for this session and project |
+| `/scripts details` | Open the details pane |
 | `/scripts on` / `off` | Turn it on or off |
 | `/scripts nudge` | Remind Claude, and let it decide (the default) |
 | `/scripts strict` | After 3× the threshold, refuse more of the same step by hand until a script is used |
@@ -54,8 +59,8 @@ No language is fixed. Claude uses the language the project already uses: a Node 
 
 ## Files
 
-- `hooks/register.tsx`: the hooks (system prompt, prompts, tool calls, the builder, the band, `/scripts`)
-- `hooks/detect.ts`: tool-call signatures, bulk-request signals, thresholds
+- `hooks/register.tsx`: the hooks (system prompt, prompts, tool calls, the builder, the band, the details pane, `/scripts`)
+- `hooks/detect.ts`: tool-call signatures, bulk-request signals, thresholds, script descriptions
 - `hooks/prompts.ts`: the system-prompt rule, the nudges and the builder's instructions
 - `tests/smith.test.ts`: run with `claude plugin test .`
 

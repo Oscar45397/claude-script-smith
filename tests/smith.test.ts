@@ -2,7 +2,7 @@ import { describe, expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
-import { bulkSignals, isSignature, readBash, signatureOf, thresholdFor } from '../hooks/detect'
+import { bulkSignals, describeScript, isSignature, readBash, signatureOf, thresholdFor } from '../hooks/detect'
 
 const CWD = '/proj'
 const BY_HAND = {
@@ -17,10 +17,11 @@ type Seen = {
   toasts: string[]
   logs: string[]
   files: Record<string, string>
+  opened: string[]
 }
 
 function engine(on: On): Seen {
-  const seen: Seen = { registered: [], contexts: [], promptContexts: [], toasts: [], logs: [], files: {} }
+  const seen: Seen = { registered: [], contexts: [], promptContexts: [], toasts: [], logs: [], files: {}, opened: [] }
   mock.store(on)
   mock.clock(on)
   on('command.register', () => ({ value: { command: 'scripts' } }))
@@ -47,6 +48,10 @@ function engine(on: On): Seen {
   on('ui.toast', (_, e) => {
     seen.toasts.push(e.text)
     return { value: undefined }
+  })
+  on('ui.open', (_, e) => {
+    seen.opened.push(e.id)
+    return { value: { isPlaced: true } }
   })
   on('tool.call', () => ({ result: {}, text: 'some output from the tool' }))
   on('turn.complete', (_, e) => ({ text: e.answer }))
@@ -232,5 +237,118 @@ describe('signatures and signals', () => {
     const links = Array.from({ length: 6 }, (_, i) => `https://youtu.be/x${i}`).join('\n')
     expect(bulkSignals(`grab these:\n${links}`)[0]).toBe('6 links')
     expect(bulkSignals('rename the variable in utils.ts')).toEqual([])
+  })
+})
+
+const BAND = {
+  plugin: 'script-smith',
+  component: 'AbovePrompt',
+  props: {
+    hasSurvey: false,
+    isCollapsed: false,
+    isWorking: false,
+    maxRows: 10,
+    bodyColumns: 120,
+    scroll: { offset: 0, bodyRows: 10 },
+    view: {},
+  },
+} as const
+
+const PANE = {
+  plugin: 'script-smith',
+  component: 'Pane',
+  requestId: 'script-smith',
+  props: {
+    title: 'Scripts: where the work went',
+    isFocused: false,
+    bodyColumns: 90,
+    placement: 'dock',
+    scroll: { offset: 0, bodyRows: 40 },
+    view: {},
+  },
+} as const
+
+describe('shell commands that are not a program of their own', () => {
+  test('a substitution names the program it runs; a variable or a flag names none', () => {
+    expect(readBash('C=$(ls -d ~/Library/x/claude | head -1); "$C" plugin list').signature).toBeUndefined()
+    expect(readBash('"$C" plugin validate /some/folder').signature).toBeUndefined()
+    expect(readBash('URL=$(yt-dlp --get-url https://youtu.be/a1)').signature?.label).toBe('yt-dlp')
+    expect(readBash('FOO=1 nohup yt-dlp -f best URL').signature?.label).toBe('yt-dlp')
+  })
+
+  test('the commands that showed up as "-d" no longer count as a repeat', async ($, on) => {
+    const seen = engine(on)
+    await start($)
+    for (let i = 0; i < 6; i += 1) {
+      await bash($, `C=$(ls -d ~/Library/Application\\ Support/Claude/claude-code/*/claude | head -1); "$C" plugin list ${i}`)
+    }
+    expect(seen.toasts).toHaveLength(0)
+  })
+})
+
+describe('the details pane', () => {
+  test('pressing the band opens it, on every surface', async ($, on) => {
+    const seen = engine(on)
+    await start($)
+    for (let i = 0; i < 4; i += 1) await bash($, `gh issue create --title t${i}`)
+
+    for (const surface of ['terminal', 'desktop'] as const) {
+      const ui = await $.ui.mount({ ...BAND, surface })
+      await ui.press({ key: 'smith-details' })
+      await ui.press({ key: 'smith-band' })
+      await ui.unmount()
+    }
+    expect(seen.opened).toEqual(['script-smith', 'script-smith', 'script-smith', 'script-smith'])
+
+    const opened = await $.command.run({ command: 'scripts', args: 'details', ...BY_HAND })
+    expect(opened.text).toContain('details pane')
+  })
+
+  test('shows where the tokens went, what the repeat was, and what the new script does', async ($, on) => {
+    const seen = engine(on)
+    await start($)
+    for (let i = 0; i < 5; i += 1) await bash($, `yt-dlp -x https://youtu.be/clip${i}`)
+    for (let i = 0; i < 2; i += 1) await bash($, `whisper talk${i}.mp3`)
+    seen.files[`${CWD}/.claude/scripts/download_audio.sh`] = '#!/bin/bash\necho hi'
+    seen.files[`${CWD}/.claude/scripts/INDEX.md`] =
+      '- `download_audio.sh` — downloads the audio of every link in a list, skipping ones already done — bash .claude/scripts/download_audio.sh links.txt'
+    await $.tool.call({ tool: 'Write', file_path: `${CWD}/.claude/scripts/download_audio.sh`, content: '#!/bin/bash' })
+    await bash($, 'bash .claude/scripts/download_audio.sh links.txt')
+
+    for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
+      const ui = await $.ui.mount({ ...PANE, surface })
+      expect(await ui.find({ type: 'Text', text: /Where the tokens went/ })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: /yt-dlp: 5 different items by Claude/ })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: /download_audio\.sh took it over/ })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: /yt-dlp -x https:\/\/youtu\.be\/clip0/ })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: /written this session, ran 1×/ })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: /downloads the audio of every link/ })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: /took over: yt-dlp/ })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: /whisper: 2 different items by Claude/ })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: /not nudged yet/ })).toBeDefined()
+      await ui.unmount()
+    }
+  })
+
+  test('says so when nothing happened yet', async ($, on) => {
+    engine(on)
+    await start($)
+    const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+    expect(await ui.find({ type: 'Text', text: /Nothing repeated yet/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /No scripts written or run this session/ })).toBeDefined()
+    await ui.unmount()
+  })
+
+  test('a script without an index line is described by its header comment', () => {
+    expect(describeScript('.claude/scripts/a.py', null, '#!/usr/bin/env python3\n"""Converts every .mov in a folder to .mp4."""\nimport os')).toBe(
+      'Converts every .mov in a folder to .mp4.',
+    )
+    expect(describeScript('.claude/scripts/b.sh', null, '#!/bin/bash\n# Renames photos by date taken.\n# Usage: b.sh dir\nset -e')).toBe(
+      'Renames photos by date taken. Usage: b.sh dir',
+    )
+    expect(describeScript('.claude/scripts/c.js', '- `other.sh` — x — y', '// Fetches every page of the API.\nconst x = 1')).toBe(
+      'Fetches every page of the API.',
+    )
+    expect(describeScript('.claude/scripts/d.sh', null, 'set -e\necho hi')).toBeNull()
   })
 })
