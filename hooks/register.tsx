@@ -21,6 +21,7 @@ import {
   describeScript,
   displayPath,
   expandHome,
+  isScriptFile,
   isSharedPath,
   isSignature,
   scriptWritten,
@@ -120,13 +121,18 @@ function isProject(v: unknown): v is SmithProject {
   return Array.isArray(p.scripts) && typeof p.links === 'object' && p.links !== null
 }
 
+/** A library record without entries that are not script files (before 0.4.0 prose in a here-document could be read as one). */
+const cleanProject = (p: SmithProject): SmithProject => ({
+  scripts: p.scripts.filter(s => isScriptFile(s.path)),
+  links: Object.fromEntries(Object.entries(p.links).filter(([, path]) => isScriptFile(path))),
+})
+
 async function loadProjects($: EngineInterface): Promise<Record<string, SmithProject>> {
   const stored = await $.store.get(PROJECTS_KEY)
   if (typeof stored !== 'object' || stored === null) return {}
-  return Object.fromEntries(Object.entries(stored as Record<string, unknown>).filter(([, v]) => isProject(v))) as Record<
-    string,
-    SmithProject
-  >
+  return Object.fromEntries(
+    Object.entries(stored as Record<string, unknown>).flatMap(([cwd, v]) => (isProject(v) ? [[cwd, cleanProject(v)]] : [])),
+  )
 }
 
 async function loadProject($: EngineInterface, cwd: string): Promise<SmithProject> {
@@ -157,7 +163,7 @@ async function homeOf($: EngineInterface): Promise<string> {
 /** The shared library's record: its scripts, and the kinds of step they took over in any project. */
 async function loadShared($: EngineInterface): Promise<SmithProject> {
   const stored = await $.store.get(SHARED_KEY)
-  return isProject(stored) ? stored : emptyProject()
+  return isProject(stored) ? cleanProject(stored) : emptyProject()
 }
 
 async function saveShared($: EngineInterface, shared: SmithProject): Promise<void> {
@@ -244,7 +250,7 @@ function statusText(
     `Shared library (${SHARED_DIR}/, every project): ${plural(shared.scripts.length, 'script')} known, ${plural(Object.keys(shared.links).length, 'kind')} of step linked to one`,
     `This project (${cwd || 'unknown folder'}, ${SCRIPTS_DIR}/): ${plural(project.scripts.length, 'script')} known, ${plural(Object.keys(project.links).length, 'kind')} of step linked to one`,
     `Scripts chain: each takes a list or stdin and has --print-outputs. Helper: ${BUILDER_TYPE} (Sonnet).`,
-    'Commands: /scripts details · on · off · nudge · strict · threshold <n> · list · forget · forget shared · reset',
+    'Commands: /scripts (short summary) · status · details · close · on · off · nudge · strict · threshold <n> · list · forget · forget shared · reset',
   ].join('\n')
 }
 
@@ -327,7 +333,75 @@ async function recordScript(
 }
 
 async function openDetails($: EngineInterface): Promise<void> {
-  await $.ui.open({ id: PANE, title: 'Scripts: where the work went' })
+  await $.ui.open({ id: PANE, title: 'Scripts: where the work went', closeOnEscape: true })
+}
+
+async function closeDetails($: EngineInterface): Promise<void> {
+  await $.ui.close({ id: PANE })
+}
+
+/** A repeat's outcome in a few words, for the short summary. */
+function shortOutcome(r: SmithRepeat): string {
+  switch (r.outcome) {
+    case 'counting':
+      return 'not nudged yet'
+    case 'nudged':
+      return 'nudged'
+    case 'nudged-again':
+      return 'nudged twice'
+    case 'pointed':
+      return 'pointed to a script'
+    case 'script':
+      return `taken over by ${(r.script ?? 'a script').split('/').pop()}`
+    case 'refused':
+      return 'refused (strict)'
+  }
+}
+
+const BAR_CELLS = 16
+
+const bar = (share: number): string => {
+  const filled = Math.max(share > 0 ? 1 : 0, Math.round(share * BAR_CELLS))
+  return `${'█'.repeat(filled)}${'░'.repeat(BAR_CELLS - filled)}`
+}
+
+/** `/scripts`: the session in a few lines, like /usage. The pane has the whole picture. */
+function summaryText(
+  settings: SmithSettings,
+  stats: SmithStats,
+  repeats: readonly SmithRepeat[],
+  project: SmithProject,
+  shared: SmithProject,
+): string {
+  const lines = [
+    `Scripts this session: ${plural(stats.caught, 'repeat')} caught · ${plural(stats.made, 'script')} written · ${plural(stats.runs, 'script run')} · ~${kTokens(stats.tokensOnRepeats)} tokens on steps done again by hand`,
+  ]
+  const byTokens = [...repeats].filter(r => r.tokens > 0).sort((a, b) => b.tokens - a.tokens)
+  const total = byTokens.reduce((n, r) => n + r.tokens, 0)
+  if (byTokens.length > 0) {
+    lines.push('', 'Where the tokens went')
+    const shown = byTokens.slice(0, 3)
+    const labels = shown.map(r => clip(r.label, 24))
+    const width = Math.max(...labels.map(l => l.length))
+    shown.forEach((r, i) => {
+      const share = r.tokens / total
+      const percent = `${Math.round(share * 100)}%`.padStart(4)
+      const who = r.where === 'lead' ? 'by Claude' : 'in a subagent'
+      lines.push(`  ${labels[i]?.padEnd(width)}  ${bar(share)} ${percent}  ~${kTokens(r.tokens)} · ${r.count}× ${who}, ${shortOutcome(r)}`)
+    })
+    const rest = byTokens.slice(3)
+    if (rest.length > 0) {
+      lines.push(`  + ${rest.length} more, ~${kTokens(rest.reduce((n, r) => n + r.tokens, 0))} tokens`)
+    }
+  } else if (repeats.length > 0) {
+    lines.push('', `${plural(repeats.length, 'kind')} of step repeated, none past its first item yet.`)
+  }
+  lines.push(
+    '',
+    `Nudges ${settings.enabled ? 'on' : 'off'} (${settings.mode}, first at ${settings.threshold}) · libraries: ${shared.scripts.length} shared, ${project.scripts.length} in this project`,
+    '/scripts details opens the full pane · /scripts status shows settings and libraries',
+  )
+  return lines.join('\n')
 }
 
 type ScriptInfo = { about: string | null; chain: string | null }
@@ -450,8 +524,8 @@ export const register: Register = on => {
     memory.home = await homeOf($)
     await $.command.register({
       name: 'scripts',
-      description: 'Scripts instead of repeated steps: status, details pane, this project\'s scripts, nudge or strict, on/off',
-      argumentHint: 'details | on | off | nudge | strict | threshold <n> | list | forget | forget shared | reset',
+      description: 'Scripts instead of repeated steps: a short summary, the details pane, settings, nudge or strict, on/off',
+      argumentHint: 'status | details | close | on | off | nudge | strict | threshold <n> | list | forget | forget shared | reset',
     })
     await ensureBuilder($, memory)
     return next(e)
@@ -625,7 +699,23 @@ export const register: Register = on => {
         return { text: listText(await loadProject($, memory.cwd), await loadShared($)), isTextDisplayOnly: true }
       case 'details':
         await openDetails($)
-        return { text: 'Opened the details pane: where the tokens went, each repeat, and what each script does.', isTextDisplayOnly: true }
+        return {
+          text: 'Opened the details pane: where the tokens went, each repeat, and what each script does. Close it with its Close button, Escape, or /scripts close.',
+          isTextDisplayOnly: true,
+        }
+      case 'close':
+        await closeDetails($)
+        return { text: 'Closed the details pane. /scripts shows the short summary.', isTextDisplayOnly: true }
+      case '': {
+        const summary = summaryText(
+          await read($, settingsAtom),
+          await read($, statsAtom),
+          await read($, repeatsAtom),
+          await loadProject($, memory.cwd),
+          await loadShared($),
+        )
+        return { text: summary, isTextDisplayOnly: true }
+      }
       case 'forget':
         if (parts[1] === 'shared') {
           await saveShared($, emptyProject())
@@ -642,7 +732,6 @@ export const register: Register = on => {
         await note($, '')
         message = 'Session stats reset.'
         break
-      case '':
       case 'status':
         break
       default:
@@ -692,7 +781,7 @@ export const register: Register = on => {
 
   // The details pane: where the tokens went, each repeat, and what each script does.
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Progress, Text } = $.ui.resolve(e)
+    const { Box, Button, Progress, Text } = $.ui.resolve(e)
     const stats = await read($, statsAtom)
     const repeats = await read($, repeatsAtom)
     const scripts = await read($, sessionScriptsAtom)
@@ -704,7 +793,10 @@ export const register: Register = on => {
 
     return (
       <Box flexDirection="column">
-        <Text bold>This session</Text>
+        <Box>
+          <Text bold>This session </Text>
+          <Button key="smith-close" role="dismiss" label="Close" onPress={() => closeDetails($)} />
+        </Box>
         <Text dimColor>
           {stats.caught} repeat{stats.caught === 1 ? '' : 's'} caught · {stats.made} script{stats.made === 1 ? '' : 's'} written ·{' '}
           {stats.runs} script run{stats.runs === 1 ? '' : 's'} · ~{kTokens(stats.tokensOnRepeats)} tokens on steps done again by hand

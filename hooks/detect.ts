@@ -89,6 +89,32 @@ const baseName = (p: string): string => p.split('/').filter(Boolean).pop() ?? p
 
 const isScriptPath = (p: string): boolean => p.includes(`${SCRIPTS_DIR}/`) && !p.endsWith('INDEX.md')
 
+/**
+ * Whether a word names a script file in a library: a file name after
+ * `.claude/scripts/`, with no punctuation a path would not have. Prose that
+ * mentions the folder ("(~/.claude/scripts/, every project)") is not one.
+ */
+export function isScriptFile(word: string): boolean {
+  const p = word.replace(/^(['"])(.*)\1$/, '$2')
+  return isScriptPath(p) && !/^[(),;'"`<>|]/.test(p) && /\.claude\/scripts\/[^\s(),;'"`<>|]+$/.test(p) && !p.endsWith('/')
+}
+
+/** A command without its here-documents: their bodies are text fed to a program, not commands. */
+export function withoutHeredocs(command: string): string {
+  const kept: string[] = []
+  let end: string | null = null
+  for (const line of command.split('\n')) {
+    if (end !== null) {
+      if (line.trim() === end) end = null
+      continue
+    }
+    kept.push(line)
+    const m = /(?<!<)<<(?!<)-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1/.exec(line)
+    if (m?.[2]) end = m[2]
+  }
+  return kept.join('\n')
+}
+
 export function hostOf(url: string): string {
   const m = /^[a-z]+:\/\/([^/?#:]+)/i.exec(url.trim())
   return m?.[1] ? m[1].replace(/^www\./, '').toLowerCase() : ''
@@ -136,13 +162,13 @@ export type BashReading = { signature?: Signature; scriptRun?: string; scriptRun
  * program and subcommand), or nothing worth counting.
  */
 export function readBash(command: string): BashReading {
-  const segments = command.split(/&&|\|\||;|\||\n/).map(s => s.trim()).filter(Boolean)
+  const segments = withoutHeredocs(command).split(/&&|\|\||;|\||\n/).map(s => s.trim()).filter(Boolean)
 
   const runs: string[] = []
   for (const segment of segments) {
     const p = programOf(segment)
     if (!p) continue
-    const path = [p.program, ...p.args].find(isScriptPath)
+    const path = [p.program, ...p.args].find(isScriptFile)?.replace(/^(['"])(.*)\1$/, '$2')
     if (path && (!SKIP_PROGRAMS.has(p.program) || p.program === 'bash' || p.program === 'source')) {
       if (!runs.includes(path)) runs.push(path)
     }

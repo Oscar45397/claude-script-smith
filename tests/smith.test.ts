@@ -2,7 +2,7 @@ import { describe, expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
-import { bulkSignals, chainOf, describeScript, displayPath, isSignature, readBash, signatureOf, thresholdFor } from '../hooks/detect'
+import { bulkSignals, chainOf, describeScript, displayPath, isScriptFile, isSignature, readBash, signatureOf, thresholdFor, withoutHeredocs } from '../hooks/detect'
 import { builderSpec } from '../hooks/prompts'
 
 const CWD = '/proj'
@@ -21,13 +21,14 @@ type Seen = {
   logs: string[]
   files: Record<string, string>
   opened: string[]
+  closed: string[]
   /** The project folder the session reports; a test may move it. */
   cwd: string
 }
 
-function engine(on: On): Seen {
-  const seen: Seen = { registered: [], contexts: [], promptContexts: [], toasts: [], logs: [], files: {}, opened: [], cwd: CWD }
-  mock.store(on)
+function engine(on: On, stored: Record<string, unknown> = {}): Seen {
+  const seen: Seen = { registered: [], contexts: [], promptContexts: [], toasts: [], logs: [], files: {}, opened: [], closed: [], cwd: CWD }
+  mock.store(on, stored)
   mock.clock(on)
   mock.env(on, { HOME })
   on('command.register', () => ({ value: { command: 'scripts' } }))
@@ -58,6 +59,10 @@ function engine(on: On): Seen {
   on('ui.open', (_, e) => {
     seen.opened.push(e.id)
     return { value: { isPlaced: true } }
+  })
+  on('ui.close', (_, e) => {
+    seen.closed.push(e.id)
+    return { value: undefined }
   })
   on('tool.call', () => ({ result: {}, text: 'some output from the tool' }))
   on('turn.complete', (_, e) => ({ text: e.answer }))
@@ -336,6 +341,34 @@ describe('the details pane', () => {
     }
   })
 
+  test('closes with its Close button or /scripts close', async ($, on) => {
+    const seen = engine(on)
+    await start($)
+    await $.command.run({ command: 'scripts', args: 'details', ...BY_HAND })
+    const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+    await ui.press({ key: 'smith-close' })
+    await ui.unmount()
+    await $.command.run({ command: 'scripts', args: 'close', ...BY_HAND })
+    expect(seen.closed).toEqual(['script-smith', 'script-smith'])
+  })
+
+  test('/scripts is a short summary, like /usage', async ($, on) => {
+    engine(on)
+    await start($)
+    for (let i = 0; i < 9; i += 1) await bash($, `yt-dlp -x https://youtu.be/clip${i}`)
+    for (let i = 0; i < 3; i += 1) await bash($, `whisper talk${i}.mp3`)
+    for (const tool of ['pandoc', 'magick', 'curl', 'jq']) for (let i = 0; i < 2; i += 1) await bash($, `${tool} in${i}.txt`)
+
+    const summary = (await $.command.run({ command: 'scripts', args: '', ...BY_HAND })).text ?? ''
+    expect(summary).toContain('Scripts this session: 1 repeat caught')
+    expect(summary).toContain('Where the tokens went')
+    expect(summary).toMatch(/yt-dlp\s+█+░*\s+\d+%\s+~\S+ · 9× by Claude, nudged/)
+    expect(summary).toMatch(/\+ \d more, ~\S+ tokens/)
+    expect(summary).toContain('/scripts details opens the full pane')
+    expect(summary).not.toContain('yt-dlp -x https://youtu.be/clip0')
+    expect(summary.split('\n').length).toBeLessThanOrEqual(10)
+  })
+
   test('says so when nothing happened yet', async ($, on) => {
     engine(on)
     await start($)
@@ -403,7 +436,7 @@ describe('the shared library', () => {
     expect(first.join('')).toContain('the shared library has a script')
     expect(first.join('')).toContain('~/.claude/scripts/download_audio.sh')
 
-    const status = await $.command.run({ command: 'scripts', args: '', ...BY_HAND })
+    const status = await $.command.run({ command: 'scripts', args: 'status', ...BY_HAND })
     expect(status.text).toContain('Shared library (~/.claude/scripts/, every project): 1 script known, 1 kind of step')
     expect(status.text).toContain('This project (/other-project, .claude/scripts/): 0 scripts known')
 
@@ -444,5 +477,40 @@ describe('the shared library', () => {
     expect(displayPath(`${CWD}/.claude/scripts/b.py`, CWD, HOME)).toBe('.claude/scripts/b.py')
     expect(chainOf('a.sh', '- `a.sh` — x — in: links → out: .mp3 files — bash a.sh')).toBe('links → .mp3 files')
     expect(chainOf('a.sh', '- `a.sh` — x — bash a.sh')).toBeNull()
+  })
+})
+
+describe('here-documents and prose', () => {
+  test('a here-document body is text, not commands or script runs', () => {
+    const edit = "cd ~/.claude/mods/x && python3 - <<'EOF'\ns = s.replace('Shared library (~/.claude/scripts/, every project)', 'x')\nffmpeg -i a.mov b.mp4\nEOF\necho done"
+    expect(withoutHeredocs(edit)).toBe("cd ~/.claude/mods/x && python3 - <<'EOF'\necho done")
+    expect(readBash(edit).scriptRun).toBeUndefined()
+    expect(readBash('cat <<< "~/.claude/scripts/x.sh"; ls').scriptRun).toBeUndefined()
+    expect(readBash('bash .claude/scripts/convert.sh in.txt').scriptRun).toBe('.claude/scripts/convert.sh')
+    expect(readBash('python3 "~/.claude/scripts/fetch.py" urls.txt').scriptRun).toBe('~/.claude/scripts/fetch.py')
+  })
+
+  test('only a file in a library is a script', () => {
+    expect(isScriptFile('(~/.claude/scripts/,')).toBe(false)
+    expect(isScriptFile('~/.claude/scripts/')).toBe(false)
+    expect(isScriptFile('~/.claude/scripts/download.sh')).toBe(true)
+    expect(isScriptFile('/Users/me/My Project/.claude/scripts/x.py')).toBe(true)
+  })
+
+  test('a bogus script recorded from prose is forgotten when the library loads', async ($, on) => {
+    const seen = engine(on, {
+      projects: {
+        [CWD]: {
+          scripts: [{ path: '(~/.claude/scripts/,', at: 1, runs: 1 }, { path: '.claude/scripts/real.sh', at: 2, runs: 1 }],
+          links: { "bash:python3 <<'EOF": '(~/.claude/scripts/,' },
+        },
+      },
+    })
+    await start($)
+    const listed = await $.command.run({ command: 'scripts', args: 'list', ...BY_HAND })
+    expect(listed.text).toContain('.claude/scripts/real.sh')
+    expect(listed.text).not.toContain('- (~/.claude/scripts/,')
+    expect(listed.text).not.toContain('→ (~/.claude/scripts/,')
+    expect(seen.toasts).toHaveLength(0)
   })
 })
