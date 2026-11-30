@@ -1,0 +1,5 @@
+{
+  "name": "script-smith",
+  "owner": { "name": "Oscar45397" },
+  "plugins": [{ "name": "script-smith", "source": "./" }]
+}
