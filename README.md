@@ -2,7 +2,7 @@
 
 A Claude Code mod that stops Claude from doing the same step over and over by hand. When a job means many similar items (downloading a batch of videos, transcribing files, converting images, scraping pages, the same edit across many files, one API or CLI call per row), Claude writes a **local script** for it instead. The script runs every item at no token cost, faster and the same way each time, and it stays for next time: general tools in a **shared library** every project uses, project-specific ones in the project. Scripts are small and **chain with pipes**, so a download script and a transcribe script built months apart in different repos combine into one job.
 
-It works alongside model-router, another mod: the router picks which model does the work, and script-smith keeps repetitive work off any model.
+It works alongside [model-router](https://github.com/Oscar45397/claude-model-router): the router picks which model does the work, and script-smith keeps repetitive work off any model.
 
 ## Install
 
