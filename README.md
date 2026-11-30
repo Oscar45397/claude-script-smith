@@ -86,3 +86,6 @@ So `bash ~/.claude/scripts/download_audio.sh links.txt --print-outputs | python3
 - `hooks/prompts.ts`: the system-prompt rule, the libraries, the chaining contract, the nudges and the builder's instructions
 - `tests/smith.test.ts`: run with `claude plugin test .`
 
+## License
+
+MIT. See [LICENSE](LICENSE).
