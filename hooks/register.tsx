@@ -13,9 +13,15 @@ import type {
 import {
   INDEX_FILE,
   SCRIPTS_DIR,
+  SHARED_DIR,
+  SHARED_INDEX,
   bulkSignals,
+  chainOf,
   clip,
   describeScript,
+  displayPath,
+  expandHome,
+  isSharedPath,
   isSignature,
   scriptWritten,
   signatureOf,
@@ -33,6 +39,7 @@ import {
   scriptSection,
   strictDenyText,
 } from './prompts'
+import type { LibraryListing } from './prompts'
 
 const DEFAULT_SETTINGS: SmithSettings = { enabled: true, mode: 'nudge', threshold: 4 }
 const EMPTY_STATS: SmithStats = { caught: 0, made: 0, runs: 0, bulk: 0, tokensOnRepeats: 0 }
@@ -43,7 +50,7 @@ const lastAtom = atom({ plugin: 'script-smith', key: 'last' } as const, null)
 // Change a tag when that value's fields change: an earlier version's value outlives a reload.
 const repeatsAtom = atom({ plugin: 'script-smith', key: 'repeats' } as const, [], { shape: 'repeats-1' })
 const sessionScriptsAtom = atom({ plugin: 'script-smith', key: 'sessionScripts' } as const, [], {
-  shape: 'scripts-1',
+  shape: 'scripts-2',
 })
 
 /** The details pane the band opens. */
@@ -53,6 +60,7 @@ const MAX_SESSION_SCRIPTS = 20
 
 const SETTINGS_KEY = 'settings'
 const PROJECTS_KEY = 'projects'
+const SHARED_KEY = 'shared'
 
 /** A run of similar steps that pauses this long starts counting again. */
 const WINDOW_MS = 30 * 60 * 1000
@@ -77,6 +85,8 @@ type Run = {
 
 type Memory = {
   cwd: string
+  /** The user's home folder, where the shared library lives; '' until read. */
+  home: string
   isBackground: boolean
   hasBuilder: boolean
   /** Per agent (`lead` or a subagent's id): the runs of similar steps it is doing. */
@@ -135,7 +145,31 @@ async function saveProject($: EngineInterface, cwd: string, project: SmithProjec
   await $.store.set(PROJECTS_KEY, Object.fromEntries(kept))
 }
 
-const relative = (cwd: string, path: string): string => (cwd && path.startsWith(`${cwd}/`) ? path.slice(cwd.length + 1) : path)
+/** The user's home folder, where the shared library lives; '' when it cannot be read. */
+async function homeOf($: EngineInterface): Promise<string> {
+  try {
+    return (await $.env.get('HOME')) ?? ''
+  } catch {
+    return ''
+  }
+}
+
+/** The shared library's record: its scripts, and the kinds of step they took over in any project. */
+async function loadShared($: EngineInterface): Promise<SmithProject> {
+  const stored = await $.store.get(SHARED_KEY)
+  return isProject(stored) ? stored : emptyProject()
+}
+
+async function saveShared($: EngineInterface, shared: SmithProject): Promise<void> {
+  await $.store.set(SHARED_KEY, {
+    scripts: shared.scripts.slice(0, MAX_SCRIPTS),
+    links: Object.fromEntries(Object.entries(shared.links).slice(-MAX_LINKS)),
+  })
+}
+
+/** The folder a library lives in, absolute; '' when it cannot be told. */
+const libraryDir = (library: 'project' | 'shared', cwd: string, home: string): string =>
+  library === 'shared' ? (home ? `${home}/${SCRIPTS_DIR}` : '') : cwd ? `${cwd}/${SCRIPTS_DIR}` : ''
 
 const kTokens = (n: number): string => (n >= 1000 ? `${Math.round(n / 1000)}k` : String(n))
 
@@ -143,23 +177,37 @@ async function note($: EngineInterface, text: string): Promise<void> {
   await update($, lastAtom, () => text)
 }
 
-/** What the library holds, for a bulk request's context. */
-async function libraryFor($: EngineInterface, cwd: string): Promise<string> {
+async function readText($: EngineInterface, path: string): Promise<string | null> {
   try {
-    const index = `${cwd}/${INDEX_FILE}`
-    if (await $.fs.exists(index)) {
-      const text = await $.fs.read(index)
-      return libraryText(typeof text === 'string' ? text : null, [])
-    }
-    const dir = `${cwd}/${SCRIPTS_DIR}`
+    if (!path || !(await $.fs.exists(path))) return null
+    const text = await $.fs.read(path)
+    return typeof text === 'string' ? text : null
+  } catch {
+    return null
+  }
+}
+
+/** One library's INDEX.md, or its file names when it has no index yet. */
+async function listingOf($: EngineInterface, dir: string): Promise<LibraryListing> {
+  if (!dir) return { index: null, files: [] }
+  const index = await readText($, `${dir}/INDEX.md`)
+  if (index) return { index, files: [] }
+  try {
     if (await $.fs.exists(dir)) {
       const entries = await $.fs.list(dir)
-      return libraryText(null, entries.map(x => x.name).filter(n => !n.startsWith('.')))
+      return { index: null, files: entries.map(x => x.name).filter(n => !n.startsWith('.')) }
     }
   } catch {
     // An unreadable library reads as none.
   }
-  return libraryText(null, [])
+  return { index: null, files: [] }
+}
+
+/** What both libraries hold, for a bulk request's context. */
+async function libraryFor($: EngineInterface, cwd: string, home: string): Promise<string> {
+  const project = await listingOf($, libraryDir('project', cwd, home))
+  const shared = await listingOf($, libraryDir('shared', cwd, home))
+  return libraryText(project, shared)
 }
 
 async function ensureBuilder($: EngineInterface, memory: Memory): Promise<void> {
@@ -181,25 +229,39 @@ function bandText(stats: SmithStats): string {
   return parts.join(' · ')
 }
 
-function statusText(settings: SmithSettings, stats: SmithStats, project: SmithProject, cwd: string): string {
+const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? '' : 's'}`
+
+function statusText(
+  settings: SmithSettings,
+  stats: SmithStats,
+  project: SmithProject,
+  shared: SmithProject,
+  cwd: string,
+): string {
   return [
     `Script nudges: ${settings.enabled ? 'on' : 'off'} · mode: ${settings.mode} · first nudge after ${settings.threshold} similar steps`,
-    `This session: ${stats.caught} repeat${stats.caught === 1 ? '' : 's'} caught, ${stats.bulk} bulk request${stats.bulk === 1 ? '' : 's'} spotted, ${stats.made} script${stats.made === 1 ? '' : 's'} written, ${stats.runs} script run${stats.runs === 1 ? '' : 's'}, ~${kTokens(stats.tokensOnRepeats)} tokens spent on repeated steps`,
-    `This project (${cwd || 'unknown folder'}): ${project.scripts.length} script${project.scripts.length === 1 ? '' : 's'} known, ${Object.keys(project.links).length} kind${Object.keys(project.links).length === 1 ? '' : 's'} of step linked to one`,
-    `Library: ${SCRIPTS_DIR}/ with ${INDEX_FILE}. Helper: ${BUILDER_TYPE} (Sonnet).`,
-    'Commands: /scripts details · on · off · nudge · strict · threshold <n> · list · forget · reset',
+    `This session: ${plural(stats.caught, 'repeat')} caught, ${plural(stats.bulk, 'bulk request')} spotted, ${plural(stats.made, 'script')} written, ${plural(stats.runs, 'script run')}, ~${kTokens(stats.tokensOnRepeats)} tokens spent on repeated steps`,
+    `Shared library (${SHARED_DIR}/, every project): ${plural(shared.scripts.length, 'script')} known, ${plural(Object.keys(shared.links).length, 'kind')} of step linked to one`,
+    `This project (${cwd || 'unknown folder'}, ${SCRIPTS_DIR}/): ${plural(project.scripts.length, 'script')} known, ${plural(Object.keys(project.links).length, 'kind')} of step linked to one`,
+    `Scripts chain: each takes a list or stdin and has --print-outputs. Helper: ${BUILDER_TYPE} (Sonnet).`,
+    'Commands: /scripts details · on · off · nudge · strict · threshold <n> · list · forget · forget shared · reset',
   ].join('\n')
 }
 
-function listText(project: SmithProject): string {
-  if (project.scripts.length === 0) return `No scripts seen in this project yet. They go in ${SCRIPTS_DIR}/.`
-  const rows = project.scripts
-    .slice(0, 30)
-    .map(s => `- ${s.path}${s.runs > 0 ? ` (run ${s.runs}×)` : ''}`)
-  const links = Object.entries(project.links)
-    .slice(-15)
-    .map(([key, path]) => `- ${key.replace(/^[a-z]+:/, '')} → ${path}`)
-  return [`Scripts in this project:`, ...rows, ...(links.length ? ['', 'Repeated steps they took over:', ...links] : [])].join('\n')
+function listText(project: SmithProject, shared: SmithProject): string {
+  const section = (title: string, empty: string, lib: SmithProject): string[] => {
+    if (lib.scripts.length === 0) return [title, empty]
+    const rows = lib.scripts.slice(0, 30).map(s => `- ${s.path}${s.runs > 0 ? ` (run ${s.runs}×)` : ''}`)
+    const links = Object.entries(lib.links)
+      .slice(-15)
+      .map(([key, path]) => `- ${key.replace(/^[a-z]+:/, '')} → ${path}`)
+    return [title, ...rows, ...(links.length ? ['Repeated steps they took over:', ...links] : [])]
+  }
+  return [
+    ...section(`Shared library (${SHARED_DIR}/, every project):`, 'No shared scripts seen yet.', shared),
+    '',
+    ...section(`This project (${SCRIPTS_DIR}/):`, 'No scripts seen in this project yet.', project),
+  ].join('\n')
 }
 
 /**
@@ -241,6 +303,7 @@ async function recordScript(
   kind: 'made' | 'run',
   at: number,
   tookOver: readonly { id: string; label: string }[],
+  isShared: boolean,
 ): Promise<void> {
   if (tookOver.length > 0) {
     const ids = new Set(tookOver.map(t => t.id))
@@ -257,6 +320,7 @@ async function recordScript(
       runs: (old?.runs ?? 0) + (kind === 'run' ? 1 : 0),
       at,
       tookOver: labels,
+      isShared,
     }
     return [next, ...list.filter(s => s.path !== path)].slice(0, MAX_SESSION_SCRIPTS)
   })
@@ -266,26 +330,28 @@ async function openDetails($: EngineInterface): Promise<void> {
   await $.ui.open({ id: PANE, title: 'Scripts: where the work went' })
 }
 
-/** What each script does, from INDEX.md or its own header comment. */
+type ScriptInfo = { about: string | null; chain: string | null }
+
+/** What each script does and what it takes and produces, from its library's INDEX.md or its own header comment. */
 async function describeAll(
   $: EngineInterface,
   cwd: string,
+  home: string,
   scripts: readonly SmithSessionScript[],
-): Promise<Record<string, string | null>> {
-  const readText = async (path: string): Promise<string | null> => {
-    try {
-      if (!(await $.fs.exists(path))) return null
-      const text = await $.fs.read(path)
-      return typeof text === 'string' ? text : null
-    } catch {
-      return null
-    }
+): Promise<Record<string, ScriptInfo>> {
+  const indexes = {
+    project: await readText($, `${libraryDir('project', cwd, home)}/INDEX.md`),
+    shared: await readText($, `${libraryDir('shared', cwd, home)}/INDEX.md`),
   }
-  const index = cwd ? await readText(`${cwd}/${INDEX_FILE}`) : null
-  const out: Record<string, string | null> = {}
+  const out: Record<string, ScriptInfo> = {}
   for (const s of scripts.slice(0, 10)) {
-    const full = s.path.startsWith('/') || !cwd ? s.path : `${cwd}/${s.path}`
-    out[s.path] = describeScript(s.path, index, null) ?? describeScript(s.path, null, await readText(full))
+    const index = s.isShared ? indexes.shared : indexes.project
+    const expanded = expandHome(s.path, home)
+    const full = expanded.startsWith('/') || !cwd ? expanded : `${cwd}/${expanded}`
+    out[s.path] = {
+      about: describeScript(s.path, index, null) ?? describeScript(s.path, null, await readText($, full)),
+      chain: chainOf(s.path, index),
+    }
   }
   return out
 }
@@ -299,7 +365,7 @@ function outcomeText(r: SmithRepeat): string {
     case 'nudged-again':
       return `asked for a script at ${r.nudgeAt}× and again at ${r.nudgeAt * 2}×`
     case 'pointed':
-      return `pointed to the project's ${r.script ?? 'script'}`
+      return `pointed to the existing ${r.script ?? 'script'}`
     case 'script':
       return `${r.script ?? 'a script'} took it over`
     case 'refused':
@@ -332,37 +398,44 @@ async function onScript(
   rawPath: string,
   kind: 'made' | 'run',
 ): Promise<void> {
-  const path = relative(memory.cwd, rawPath)
+  const isShared = isSharedPath(expandHome(rawPath, memory.home), memory.home)
+  const path = displayPath(rawPath, memory.cwd, memory.home)
   const now = await $.clock.now()
-  const project = await loadProject($, memory.cwd)
-  const existing = project.scripts.find(s => s.path === path)
+  // A shared script is remembered for every project; a project script for this folder.
+  const library = isShared ? await loadShared($) : await loadProject($, memory.cwd)
+  const existing = library.scripts.find(s => s.path === path)
   const script: SmithScript = existing
     ? { ...existing, at: now, runs: existing.runs + (kind === 'run' ? 1 : 0) }
     : { path, at: now, runs: kind === 'run' ? 1 : 0 }
-  project.scripts = [script, ...project.scripts.filter(s => s.path !== path)]
+  library.scripts = [script, ...library.scripts.filter(s => s.path !== path)]
 
   const pending = setOf(memory.pending, scope)
   const runs = runsOf(memory, scope)
   const takenOver: { id: string; label: string }[] = []
   for (const key of pending) {
-    project.links[key] = path
+    library.links[key] = path
     const run = runs.get(key)
     if (run) takenOver.push({ id: run.id, label: run.sig.label })
     runs.delete(key)
   }
   const tookOver = pending.size
   pending.clear()
-  await saveProject($, memory.cwd, project)
-  await recordScript($, path, kind, now, takenOver)
+  if (isShared) await saveShared($, library)
+  else await saveProject($, memory.cwd, library)
+  await recordScript($, path, kind, now, takenOver, isShared)
 
   await update($, statsAtom, s => (kind === 'made' ? { ...s, made: s.made + 1 } : { ...s, runs: s.runs + 1 }))
   await note($, kind === 'made' ? `wrote ${path}` : `ran ${path}`)
-  if (tookOver > 0) $.ui.log(`🛠 script-smith: ${path} takes over ${tookOver} repeated step${tookOver === 1 ? '' : 's'}; next time this project gets pointed to it.`)
+  if (tookOver > 0) {
+    const reach = isShared ? 'every project gets pointed to it from now on' : 'next time this project gets pointed to it'
+    $.ui.log(`🛠 script-smith: ${path} takes over ${tookOver} repeated step${tookOver === 1 ? '' : 's'}; ${reach}.`)
+  }
 }
 
 export const register: Register = on => {
   const memory: Memory = {
     cwd: '',
+    home: '',
     isBackground: false,
     hasBuilder: false,
     runs: new Map(),
@@ -374,10 +447,11 @@ export const register: Register = on => {
     const saved = readSettings(await $.store.get(SETTINGS_KEY))
     if (saved) await update($, settingsAtom, () => saved)
     memory.cwd = await $.session.cwd()
+    memory.home = await homeOf($)
     await $.command.register({
       name: 'scripts',
       description: 'Scripts instead of repeated steps: status, details pane, this project\'s scripts, nudge or strict, on/off',
-      argumentHint: 'details | on | off | nudge | strict | threshold <n> | list | forget | reset',
+      argumentHint: 'details | on | off | nudge | strict | threshold <n> | list | forget | forget shared | reset',
     })
     await ensureBuilder($, memory)
     return next(e)
@@ -387,6 +461,7 @@ export const register: Register = on => {
   on('prompt.submit', async ($, e, next) => {
     await ensureBuilder($, memory)
     if (!memory.cwd) memory.cwd = await $.session.cwd()
+    if (!memory.home) memory.home = await homeOf($)
     const settings = await read($, settingsAtom)
     const isOwn = !SKIPPED_ORIGINS.has(e.origin.kind) && e.isMeta !== true && e.command === undefined
     if (!settings.enabled || !isOwn) return next(e)
@@ -395,7 +470,7 @@ export const register: Register = on => {
 
     await update($, statsAtom, s => ({ ...s, bulk: s.bulk + 1 }))
     await note($, `bulk request: ${signals[0]}`)
-    const context = bulkText(signals, await libraryFor($, memory.cwd))
+    const context = bulkText(signals, await libraryFor($, memory.cwd, memory.home))
     return next({ ...e, context: [...(e.context ?? []), context] })
   }).catch(($, e, next) => next(e))
 
@@ -423,7 +498,7 @@ export const register: Register = on => {
     const scope = e.agentId ?? 'lead'
     const reading = signatureOf(e.tool, input)
     const sig = isSignature(reading) ? reading : (reading?.signature ?? null)
-    const scriptRun = !isSignature(reading) ? reading?.scriptRun : undefined
+    const scriptRuns = !isSignature(reading) ? (reading?.scriptRuns ?? []) : []
     const written = scriptWritten(e.tool, input)
     const now = await $.clock.now()
 
@@ -448,7 +523,7 @@ export const register: Register = on => {
     if (ran.deny !== undefined || ran.isError === true) return ran
 
     if (written) await onScript($, memory, scope, written, 'made')
-    if (scriptRun) await onScript($, memory, scope, scriptRun, 'run')
+    for (const path of scriptRuns) await onScript($, memory, scope, path, 'run')
     if (!sig) return ran
 
     const runs = runsOf(memory, scope)
@@ -471,13 +546,14 @@ export const register: Register = on => {
 
     const add: string[] = []
 
-    // A kind of step a script in this project took over before.
+    // A kind of step a script took over before: in this project, or in the shared library from any project.
     const pointed = setOf(memory.pointed, scope)
     if (!pointed.has(sig.key)) {
-      const known = (await loadProject($, memory.cwd)).links[sig.key]
+      const local = (await loadProject($, memory.cwd)).links[sig.key]
+      const known = local ?? (await loadShared($)).links[sig.key]
       if (known) {
         pointed.add(sig.key)
-        add.push(knownScriptText(sig.label, known))
+        add.push(knownScriptText(sig.label, known, local === undefined))
         await note($, `pointed to ${known}`)
         await recordRepeat($, run, scope, limit, { outcome: 'pointed', script: known })
       }
@@ -546,13 +622,18 @@ export const register: Register = on => {
         break
       }
       case 'list':
-        return { text: listText(await loadProject($, memory.cwd)), isTextDisplayOnly: true }
+        return { text: listText(await loadProject($, memory.cwd), await loadShared($)), isTextDisplayOnly: true }
       case 'details':
         await openDetails($)
         return { text: 'Opened the details pane: where the tokens went, each repeat, and what each script does.', isTextDisplayOnly: true }
       case 'forget':
-        await saveProject($, memory.cwd, emptyProject())
-        message = 'Forgot this project\'s scripts and links. The files in .claude/scripts/ are untouched.'
+        if (parts[1] === 'shared') {
+          await saveShared($, emptyProject())
+          message = `Forgot the shared library's links. The files in ${SHARED_DIR}/ are untouched.`
+        } else {
+          await saveProject($, memory.cwd, emptyProject())
+          message = `Forgot this project's scripts and links. The files in ${SCRIPTS_DIR}/ are untouched; /scripts forget shared forgets the shared library's.`
+        }
         break
       case 'reset':
         await update($, statsAtom, () => EMPTY_STATS)
@@ -570,7 +651,11 @@ export const register: Register = on => {
     const settings = await read($, settingsAtom)
     const stats = await read($, statsAtom)
     const project = await loadProject($, memory.cwd)
-    return { text: [message, statusText(settings, stats, project, memory.cwd)].filter(Boolean).join('\n\n'), isTextDisplayOnly: true }
+    const shared = await loadShared($)
+    return {
+      text: [message, statusText(settings, stats, project, shared, memory.cwd)].filter(Boolean).join('\n\n'),
+      isTextDisplayOnly: true,
+    }
   })
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
@@ -611,7 +696,7 @@ export const register: Register = on => {
     const stats = await read($, statsAtom)
     const repeats = await read($, repeatsAtom)
     const scripts = await read($, sessionScriptsAtom)
-    const about = await describeAll($, memory.cwd, scripts)
+    const info = await describeAll($, memory.cwd, memory.home, scripts)
     const width = Math.max(30, e.props.bodyColumns - 2)
     const total = repeats.reduce((n, r) => n + r.tokens, 0)
     const byTokens = [...repeats].filter(r => r.tokens > 0).sort((a, b) => b.tokens - a.tokens)
@@ -661,15 +746,21 @@ export const register: Register = on => {
         <Text> </Text>
         <Text bold>Scripts</Text>
         {scripts.length === 0 ? (
-          <Text dimColor>No scripts written or run this session. They go in {SCRIPTS_DIR}/.</Text>
+          <Text dimColor>
+            No scripts written or run this session. General tools go in {SHARED_DIR}/, this project's own in {SCRIPTS_DIR}/.
+          </Text>
         ) : (
           scripts.map(s => (
             <Box flexDirection="column">
               <Text>
-                {s.path}: {s.isMade ? 'written this session' : 'from the library'}
+                {s.path} ({s.isShared ? 'shared library' : 'this project'}): {s.isMade ? 'written this session' : 'from the library'}
                 {s.runs > 0 ? `, ran ${s.runs}×` : ', not run yet'}
               </Text>
-              <Text dimColor>  {about[s.path] ?? `no description yet: it has no line in ${INDEX_FILE} and no header comment`}</Text>
+              <Text dimColor>
+                {'  '}
+                {info[s.path]?.about ?? `no description yet: it has no line in ${s.isShared ? SHARED_INDEX : INDEX_FILE} and no header comment`}
+              </Text>
+              {info[s.path]?.chain && <Text dimColor>  chains: {info[s.path]?.chain}</Text>}
               {s.tookOver.length > 0 && <Text dimColor>  took over: {s.tookOver.join(', ')}</Text>}
             </Box>
           ))

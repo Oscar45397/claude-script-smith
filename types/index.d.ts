@@ -70,6 +70,8 @@ export type SmithSessionScript = {
   at: number
   /** Labels of the repeated steps it took over. */
   tookOver: string[]
+  /** In the shared library (~/.claude/scripts/) rather than the project's. */
+  isShared: boolean
 }
 
 declare module 'claude-code' {

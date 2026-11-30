@@ -18,6 +18,27 @@ export type Signature = {
 
 export const SCRIPTS_DIR = '.claude/scripts'
 export const INDEX_FILE = `${SCRIPTS_DIR}/INDEX.md`
+/** The shared library every project on this machine uses, as Claude writes it. */
+export const SHARED_DIR = `~/${SCRIPTS_DIR}`
+export const SHARED_INDEX = `${SHARED_DIR}/INDEX.md`
+
+/** `~/x` as an absolute path under `home`; anything else unchanged. */
+export const expandHome = (path: string, home: string): string =>
+  home && (path === '~' || path.startsWith('~/')) ? `${home}${path.slice(1)}` : path
+
+/** Whether a path is in the shared library: `~/.claude/scripts/...` or its absolute form. */
+export function isSharedPath(path: string, home: string): boolean {
+  if (path.startsWith(`${SHARED_DIR}/`)) return true
+  return home !== '' && path.startsWith(`${home}/${SCRIPTS_DIR}/`)
+}
+
+/** How a script's path reads to a person: `~/.claude/scripts/x` for shared, relative inside the project. */
+export function displayPath(path: string, cwd: string, home: string): string {
+  const full = expandHome(path, home)
+  if (home && full.startsWith(`${home}/${SCRIPTS_DIR}/`)) return `~${full.slice(home.length)}`
+  if (cwd && full.startsWith(`${cwd}/`)) return full.slice(cwd.length + 1)
+  return full
+}
 
 /** How many distinct items of a kind, relative to the threshold, before a nudge. */
 const FACTOR: Record<Kind, number> = {
@@ -107,7 +128,8 @@ function programFrom(word: string, args: string[]): { program: string; args: str
   return { program, args }
 }
 
-export type BashReading = { signature?: Signature; scriptRun?: string }
+/** `scriptRun` is the first library script a command runs; `scriptRuns` all of them, for a chain. */
+export type BashReading = { signature?: Signature; scriptRun?: string; scriptRuns?: string[] }
 
 /**
  * Reads a shell command: a run of a library script, a step of a job (its
@@ -116,14 +138,16 @@ export type BashReading = { signature?: Signature; scriptRun?: string }
 export function readBash(command: string): BashReading {
   const segments = command.split(/&&|\|\||;|\||\n/).map(s => s.trim()).filter(Boolean)
 
+  const runs: string[] = []
   for (const segment of segments) {
     const p = programOf(segment)
     if (!p) continue
     const path = [p.program, ...p.args].find(isScriptPath)
     if (path && (!SKIP_PROGRAMS.has(p.program) || p.program === 'bash' || p.program === 'source')) {
-      return { scriptRun: path }
+      if (!runs.includes(path)) runs.push(path)
     }
   }
+  if (runs.length > 0) return { scriptRun: runs[0], scriptRuns: runs }
   if (BATCHED.test(command)) return {}
 
   for (const segment of segments) {
@@ -311,4 +335,12 @@ export function describeScript(path: string, index: string | null, source: strin
   }
   const text = said.join(' ').replace(/\s+/g, ' ').trim()
   return text ? clip(text, 200) : null
+}
+
+/** What a script takes and produces, from its INDEX.md line's "in: … → out: …" part; null when it has none. */
+export function chainOf(path: string, index: string | null): string | null {
+  const name = baseName(path)
+  const line = index?.split('\n').find(l => l.includes(name))
+  const m = line ? /\bin:\s*(.+?)\s*(?:→|->)\s*out:\s*(.+?)(?:\s+[—–]\s+|$)/i.exec(line) : null
+  return m?.[1] && m[2] ? `${m[1].replace(/`/g, '')} → ${m[2].replace(/`/g, '')}` : null
 }

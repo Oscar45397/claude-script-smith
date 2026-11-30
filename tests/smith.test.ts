@@ -2,9 +2,12 @@ import { describe, expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
-import { bulkSignals, describeScript, isSignature, readBash, signatureOf, thresholdFor } from '../hooks/detect'
+import { bulkSignals, chainOf, describeScript, displayPath, isSignature, readBash, signatureOf, thresholdFor } from '../hooks/detect'
+import { builderSpec } from '../hooks/prompts'
 
 const CWD = '/proj'
+const HOME = '/home/me'
+const SHARED = `${HOME}/.claude/scripts`
 const BY_HAND = {
   origin: { kind: 'composer' },
   presentation: { isFullscreen: false, columns: 100 },
@@ -18,15 +21,18 @@ type Seen = {
   logs: string[]
   files: Record<string, string>
   opened: string[]
+  /** The project folder the session reports; a test may move it. */
+  cwd: string
 }
 
 function engine(on: On): Seen {
-  const seen: Seen = { registered: [], contexts: [], promptContexts: [], toasts: [], logs: [], files: {}, opened: [] }
+  const seen: Seen = { registered: [], contexts: [], promptContexts: [], toasts: [], logs: [], files: {}, opened: [], cwd: CWD }
   mock.store(on)
   mock.clock(on)
+  mock.env(on, { HOME })
   on('command.register', () => ({ value: { command: 'scripts' } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('session.cwd', () => ({ value: CWD }))
+  on('session.cwd', () => ({ value: seen.cwd }))
   on('agent.limits', () => ({ value: { concurrent: 10, depth: 1, isBackgroundEnabled: true } }))
   on('agent.register', (_, e) => {
     seen.registered.push(`${e.name}:${e.model}`)
@@ -350,5 +356,93 @@ describe('the details pane', () => {
       'Fetches every page of the API.',
     )
     expect(describeScript('.claude/scripts/d.sh', null, 'set -e\necho hi')).toBeNull()
+  })
+})
+
+describe('scripts that chain', () => {
+  test('the rule and the builder both ask for list or stdin input and --print-outputs', async ($, on) => {
+    engine(on)
+    await start($)
+    const text = (await compose($, ['Agent'])).sections.find(s => s.id === 'script-smith:scripts')?.text ?? ''
+    for (const part of ['--print-outputs', 'from stdin when the input is `-`', 'in: <what it takes> → out: <what it produces>']) {
+      expect(text).toContain(part)
+      expect(builderSpec(false).prompt).toContain(part)
+    }
+  })
+
+  test('a piped chain counts as a run of each script in it', async ($, on) => {
+    engine(on)
+    await start($)
+    await bash($, 'bash ~/.claude/scripts/download_audio.sh links.txt --print-outputs | python3 .claude/scripts/transcribe.py -')
+    const listed = await $.command.run({ command: 'scripts', args: 'list', ...BY_HAND })
+    expect(listed.text).toContain('~/.claude/scripts/download_audio.sh (run 1×)')
+    expect(listed.text).toContain('.claude/scripts/transcribe.py (run 1×)')
+  })
+})
+
+describe('the shared library', () => {
+  test('the rule names both libraries', async ($, on) => {
+    engine(on)
+    await start($)
+    const text = (await compose($, ['Agent'])).sections.find(s => s.id === 'script-smith:scripts')?.text ?? ''
+    expect(text).toContain('`~/.claude/scripts/`, used by every project')
+    expect(text).toContain("This project's library, `.claude/scripts/`")
+  })
+
+  test('a shared script that took over a step in one project is suggested in another', async ($, on) => {
+    const seen = engine(on)
+    await start($)
+    for (let i = 0; i < 4; i += 1) await bash($, `yt-dlp -x https://youtu.be/a${i}`)
+    await $.tool.call({ tool: 'Write', file_path: `${SHARED}/download_audio.sh`, content: '#!/bin/bash' })
+    expect(seen.logs.some(l => l.includes('every project gets pointed to it'))).toBe(true)
+
+    // Another project, another session: the first download by hand is pointed to the shared script.
+    seen.cwd = '/other-project'
+    await start($)
+    const first = await bash($, 'yt-dlp -x https://youtu.be/new1')
+    expect(first.join('')).toContain('the shared library has a script')
+    expect(first.join('')).toContain('~/.claude/scripts/download_audio.sh')
+
+    const status = await $.command.run({ command: 'scripts', args: '', ...BY_HAND })
+    expect(status.text).toContain('Shared library (~/.claude/scripts/, every project): 1 script known, 1 kind of step')
+    expect(status.text).toContain('This project (/other-project, .claude/scripts/): 0 scripts known')
+
+    await $.command.run({ command: 'scripts', args: 'forget shared', ...BY_HAND })
+    await start($)
+    expect((await bash($, 'yt-dlp -x https://youtu.be/new2')).join('')).not.toContain('shared library')
+  })
+
+  test('a bulk request gets both libraries beside it', async ($, on) => {
+    const seen = engine(on)
+    await start($)
+    seen.files[`${SHARED}/INDEX.md`] = '- `download_audio.sh` — audio from links — in: links → out: .mp3 files — bash ~/.claude/scripts/download_audio.sh links.txt'
+    seen.files[`${CWD}/.claude/scripts/INDEX.md`] = '- `publish.py` — uploads episodes to our CMS — in: .mp3 files → out: episode URLs — python3 .claude/scripts/publish.py -'
+    await $.prompt.submit({ text: 'download and publish all the episodes in links.txt', wait: false, origin: { kind: 'composer' } })
+    const ctx = (seen.promptContexts[seen.promptContexts.length - 1] ?? []).join('\n')
+    expect(ctx).toContain('The shared script library (~/.claude/scripts/INDEX.md)')
+    expect(ctx).toContain('download_audio.sh')
+    expect(ctx).toContain('publish.py')
+  })
+
+  test('the details pane says which library a script is in and how it chains', async ($, on) => {
+    const seen = engine(on)
+    await start($)
+    seen.files[`${SHARED}/INDEX.md`] = '- `download_audio.sh` — audio from links — in: links → out: .mp3 files — bash ~/.claude/scripts/download_audio.sh links.txt'
+    seen.files[`${SHARED}/download_audio.sh`] = '#!/bin/bash'
+    await $.tool.call({ tool: 'Write', file_path: `${SHARED}/download_audio.sh`, content: '#!/bin/bash' })
+
+    const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+    expect(await ui.find({ type: 'Text', text: /~\/\.claude\/scripts\/download_audio\.sh \(shared library\): written this session/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /audio from links/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /chains: links → \.mp3 files/ })).toBeDefined()
+    await ui.unmount()
+  })
+
+  test('paths read the way a person writes them', () => {
+    expect(displayPath(`${SHARED}/a.sh`, CWD, HOME)).toBe('~/.claude/scripts/a.sh')
+    expect(displayPath('~/.claude/scripts/a.sh', CWD, HOME)).toBe('~/.claude/scripts/a.sh')
+    expect(displayPath(`${CWD}/.claude/scripts/b.py`, CWD, HOME)).toBe('.claude/scripts/b.py')
+    expect(chainOf('a.sh', '- `a.sh` — x — in: links → out: .mp3 files — bash a.sh')).toBe('links → .mp3 files')
+    expect(chainOf('a.sh', '- `a.sh` — x — bash a.sh')).toBeNull()
   })
 })
