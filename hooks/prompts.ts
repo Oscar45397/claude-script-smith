@@ -31,7 +31,7 @@ const INDEX_LINE = '"- `name` — what it does — in: <what it takes> → out: 
  */
 export function scriptSection(canDelegate: boolean): string {
   const builder = canDelegate
-    ? `\n\nFor a routine script, hand it to the \`${BUILDER_TYPE}\` helper (Sonnet) and keep working. Give it the inputs, where the output goes and how it should be named, and one sample item to test on. Leave its model unset.`
+    ? `\n\nFor a routine script, hand it to the \`${BUILDER_TYPE}\` helper (Sonnet) as soon as you know the step will repeat, and keep working on the rest of the job meanwhile. Give it the inputs, where the output goes and how it should be named, and one sample item to test on. Leave its model unset.`
     : ''
   return `# Scripts instead of repetition
 
@@ -39,17 +39,19 @@ When a task means doing the same kind of step many times, don't do the items one
 
 Rule of thumb: about 5 or more similar items, or a count you don't know yet, gets a script. For 1 to 3 items, just do them.
 
+Decide before the first item, not after the repeats. If you already know a step will run many times (the request lists the items, you can see from the files or data that there are many, or your own plan calls for the same command, edit or call again and again), make the script first, or hand it to the builder to write in the background, instead of doing items by hand until a reminder or a pile of tool results tells you to. Never wait out the repetitions: the reminders after a tool result are only a fallback for repetition you did not see coming. Run the first item or two through the script as its test, then the rest.
+
 ${WHERE}
 
 How:
 1. Reuse or extend a script from either library first. For a job of several steps, chain existing scripts with pipes before writing anything new.
-2. Otherwise write a new script in the library it belongs in. Use the language the project already uses, else Python 3 with the standard library, or bash when it is only a few commands. Shared scripts must not depend on the project they were made in. Use tools that are already installed (yt-dlp, ffmpeg, whisper, jq, curl, pandoc, ImageMagick and so on), and check with \`command -v\` first. If one is missing, say so and don't install anything without asking.
+2. Otherwise write a new script, before the first item when you know up front that the step repeats, in the library it belongs in. Use the language the project already uses, else Python 3 with the standard library, or bash when it is only a few commands. Shared scripts must not depend on the project they were made in. Use tools that are already installed (yt-dlp, ffmpeg, whisper, jq, curl, pandoc, ImageMagick and so on), and check with \`command -v\` first. If one is missing, say so and don't install anything without asking.
 3. Make it reliable and chainable:
 ${CONTRACT}
 4. Run it on one or two items and check the output, then run it on the rest. Run long jobs in the background.
 5. Add a line for it to its library's INDEX.md, in the form ${INDEX_LINE}.
 
-When a note after a tool result says you are repeating a step, take it seriously. If more than a couple of items are left, switch to a script.${builder}`
+When a note after a tool result says you are repeating a step, take it seriously. If more than a couple of items are left, switch to a script. Better still, never need that note: spot the repetition in the plan and script it first.${builder}`
 }
 
 const BUILDER_PROMPT = `You are a script builder working for a lead agent. You get a repetitive job, many items processed the same way, and turn it into a local script.
@@ -100,7 +102,7 @@ export function strictDenyText(label: string, count: number): string {
 }
 
 export function bulkText(signals: readonly string[], library: string): string {
-  return `script-smith: this request looks like bulk work (${signals.join(', ')}). Before you start on the items one at a time, decide whether a local script should do them, or several chained; see "Scripts instead of repetition".\n\n${library}`
+  return `script-smith: this request looks like bulk work (${signals.join(', ')}). Before you start on the items one at a time, decide whether a local script should do them, or several chained, and if so make it first (or hand it to the builder in the background) rather than doing items by hand to find out; see "Scripts instead of repetition".\n\n${library}`
 }
 
 export type LibraryListing = { index: string | null; files: readonly string[] }
