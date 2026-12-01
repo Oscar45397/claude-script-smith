@@ -16,6 +16,8 @@ export const DESCRIPTION = 'Reusable scripts Claude wrote for repeated jobs: how
 /** Overlay limits (docs/ADDONS.md): 6 lines of 80 characters. */
 export const MAX_LINES = 6
 export const LINE_CHARS = 80
+/** Script lines are cut shorter, so they stay on one row in the overlay's default width. */
+const SCRIPT_LINE_CHARS = 62
 
 export type Library = 'all' | 'shared' | 'project'
 
@@ -140,7 +142,7 @@ const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? '' 
 
 /** One line for the card: "name — what it does", cut to the overlay's limit. */
 export function scriptLine(s: LibraryScript): string {
-  return clip(s.about ? `${s.name} — ${s.about}` : s.name, LINE_CHARS)
+  return clip(s.about ? `${s.name} — ${s.about}` : s.name, SCRIPT_LINE_CHARS)
 }
 
 function sessionLine(n: SessionNumbers): string | null {
