@@ -41,6 +41,8 @@ import {
   strictDenyText,
 } from './prompts'
 import type { LibraryListing } from './prompts'
+import type { CardMemory } from './overlay'
+import { isCardShowing, newCardMemory, refreshCard, removeCard } from './overlay'
 
 const DEFAULT_SETTINGS: SmithSettings = { enabled: true, mode: 'nudge', threshold: 4 }
 const EMPTY_STATS: SmithStats = { caught: 0, made: 0, runs: 0, bulk: 0, tokensOnRepeats: 0 }
@@ -96,6 +98,8 @@ type Memory = {
   pending: Map<string, Set<string>>
   /** Per agent: kinds of step it was already pointed at a known script for. */
   pointed: Map<string, Set<string>>
+  /** What the overlay add-on card last wrote (hooks/overlay.tsx). */
+  card: CardMemory
 }
 
 function readSettings(value: unknown): SmithSettings | null {
@@ -515,6 +519,7 @@ export const register: Register = on => {
     runs: new Map(),
     pending: new Map(),
     pointed: new Map(),
+    card: newCardMemory(),
   }
 
   on('session.start', async ($, e, next) => {
@@ -528,6 +533,7 @@ export const register: Register = on => {
       argumentHint: 'status | details | close | on | off | nudge | strict | threshold <n> | list | forget | forget shared | reset',
     })
     await ensureBuilder($, memory)
+    await refreshCard($, memory.card, await read($, statsAtom), await read($, settingsAtom), wanted => changeSettings($, () => wanted))
     return next(e)
   })
 
@@ -662,7 +668,15 @@ export const register: Register = on => {
       memory.runs.delete(e.agentId)
       memory.pending.delete(e.agentId)
       memory.pointed.delete(e.agentId)
+    } else {
+      await refreshCard($, memory.card, await read($, statsAtom), await read($, settingsAtom), wanted => changeSettings($, () => wanted))
     }
+    return next(e)
+  })
+
+  // The overlay's Script library card goes with the session.
+  on('session.end', async ($, e, next) => {
+    await removeCard($, memory.card)
     return next(e)
   })
 
@@ -749,6 +763,8 @@ export const register: Register = on => {
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.props.hasSurvey) return next(e)
+    // The overlay's Script library card says the same; the band stays away while it shows.
+    if (await isCardShowing($, memory.card)) return next(e)
     const settings = await read($, settingsAtom)
     const stats = await read($, statsAtom)
     const isQuiet = stats.caught === 0 && stats.made === 0 && stats.runs === 0
