@@ -41,6 +41,8 @@ import {
   strictDenyText,
 } from './prompts'
 import type { LibraryListing } from './prompts'
+import type { CardMemory } from './overlay'
+import { isCardShowing, newCardMemory, refreshCard, removeCard } from './overlay'
 
 const DEFAULT_SETTINGS: SmithSettings = { enabled: true, mode: 'nudge', threshold: 4 }
 const EMPTY_STATS: SmithStats = { caught: 0, made: 0, runs: 0, bulk: 0, tokensOnRepeats: 0 }
@@ -96,6 +98,8 @@ type Memory = {
   pending: Map<string, Set<string>>
   /** Per agent: kinds of step it was already pointed at a known script for. */
   pointed: Map<string, Set<string>>
+  /** What the overlay add-on card last wrote (hooks/overlay.tsx). */
+  card: CardMemory
 }
 
 function readSettings(value: unknown): SmithSettings | null {
@@ -430,21 +434,35 @@ async function describeAll(
   return out
 }
 
-function outcomeText(r: SmithRepeat): string {
+/** What happened to a repeat, and the colour that says whether it ended well. */
+function outcomeOf(r: SmithRepeat): { text: string; color: 'success' | 'warning' | 'error' | 'subtle' } {
+  const name = (r.script ?? 'a script').split('/').pop()
   switch (r.outcome) {
     case 'counting':
-      return `not nudged yet (that comes at ${r.nudgeAt})`
+      return { text: `Not nudged yet (the nudge comes at ${r.nudgeAt}×)`, color: 'subtle' }
     case 'nudged':
-      return `asked for a script at ${r.nudgeAt}×`
+      return { text: `Nudged at ${r.nudgeAt}× to use a script, none yet`, color: 'warning' }
     case 'nudged-again':
-      return `asked for a script at ${r.nudgeAt}× and again at ${r.nudgeAt * 2}×`
+      return { text: `Nudged at ${r.nudgeAt}× and ${r.nudgeAt * 2}× to use a script, none yet`, color: 'warning' }
     case 'pointed':
-      return `pointed to the existing ${r.script ?? 'script'}`
+      return { text: `Pointed to the existing ${name}`, color: 'success' }
     case 'script':
-      return `${r.script ?? 'a script'} took it over`
+      return { text: `Taken over by ${name}`, color: 'success' }
     case 'refused':
-      return 'more by hand was refused (strict mode)'
+      return { text: 'More by hand was refused (strict mode)', color: 'error' }
   }
+}
+
+/** An example command as a person would read it: no leading `cd …&&`, home as ~, first line only. */
+function exampleText(command: string, home: string): string {
+  let s = command.trim()
+  for (let prev = ''; prev !== s; ) {
+    prev = s
+    s = s.replace(/^cd\s+("[^"]*"|'[^']*'|\S+)\s*(&&|;)\s*/, '')
+  }
+  if (home) s = s.split(home).join('~')
+  const lines = s.split('\n')
+  return lines.length > 1 ? `${lines[0]} …` : s
 }
 
 const timeOf = (ms: number): string => {
@@ -515,6 +533,7 @@ export const register: Register = on => {
     runs: new Map(),
     pending: new Map(),
     pointed: new Map(),
+    card: newCardMemory(),
   }
 
   on('session.start', async ($, e, next) => {
@@ -528,6 +547,7 @@ export const register: Register = on => {
       argumentHint: 'status | details | close | on | off | nudge | strict | threshold <n> | list | forget | forget shared | reset',
     })
     await ensureBuilder($, memory)
+    await refreshCard($, memory.card, await read($, statsAtom), await read($, settingsAtom), wanted => changeSettings($, () => wanted))
     return next(e)
   })
 
@@ -662,7 +682,15 @@ export const register: Register = on => {
       memory.runs.delete(e.agentId)
       memory.pending.delete(e.agentId)
       memory.pointed.delete(e.agentId)
+    } else {
+      await refreshCard($, memory.card, await read($, statsAtom), await read($, settingsAtom), wanted => changeSettings($, () => wanted))
     }
+    return next(e)
+  })
+
+  // The overlay's Script library card goes with the session.
+  on('session.end', async ($, e, next) => {
+    await removeCard($, memory.card)
     return next(e)
   })
 
@@ -749,6 +777,8 @@ export const register: Register = on => {
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.props.hasSurvey) return next(e)
+    // The overlay's Script library card says the same; the band stays away while it shows.
+    if (await isCardShowing($, memory.card)) return next(e)
     const settings = await read($, settingsAtom)
     const stats = await read($, statsAtom)
     const isQuiet = stats.caught === 0 && stats.made === 0 && stats.runs === 0
@@ -789,74 +819,108 @@ export const register: Register = on => {
     const width = Math.max(30, e.props.bodyColumns - 2)
     const total = repeats.reduce((n, r) => n + r.tokens, 0)
     const byTokens = [...repeats].filter(r => r.tokens > 0).sort((a, b) => b.tokens - a.tokens)
-    const where = (r: SmithRepeat): string => (r.where === 'lead' ? 'by Claude' : 'in a subagent')
+    const who = (r: SmithRepeat): string => (r.where === 'lead' ? 'by Claude' : 'in a subagent')
+    const span = (r: SmithRepeat): string =>
+      `${timeOf(r.firstAt)}${r.lastAt - r.firstAt > 60_000 ? `–${timeOf(r.lastAt)}` : ''}`
+    const percent = (n: number): string => `${Math.round((n / Math.max(total, 1)) * 100)}%`
+
+    const heading = (title: string) => (
+      <Box marginTop={1}>
+        <Text bold size="heading">
+          {title}
+        </Text>
+      </Box>
+    )
+    const stat = (value: string, label: string) => (
+      <Box flexDirection="column" marginRight={3}>
+        <Text bold tabular size="title">
+          {value}
+        </Text>
+        <Text dimColor size="caption">
+          {label}
+        </Text>
+      </Box>
+    )
 
     return (
       <Box flexDirection="column">
-        <Box>
-          <Text bold>This session </Text>
+        <Box justifyContent="space-between">
+          <Text bold size="title">
+            Scripts this session
+          </Text>
           <Button key="smith-close" role="dismiss" label="Close" onPress={() => closeDetails($)} />
         </Box>
-        <Text dimColor>
-          {stats.caught} repeat{stats.caught === 1 ? '' : 's'} caught · {stats.made} script{stats.made === 1 ? '' : 's'} written ·{' '}
-          {stats.runs} script run{stats.runs === 1 ? '' : 's'} · ~{kTokens(stats.tokensOnRepeats)} tokens on steps done again by hand
-        </Text>
 
-        <Text> </Text>
-        <Text bold>Where the tokens went</Text>
-        {byTokens.length === 0 ? (
-          <Text dimColor>No tokens on repeated steps yet: the first of each kind is not counted.</Text>
-        ) : (
-          byTokens.map(r => (
-            <Progress
-              label={clip(`${r.label} · ${r.count}× ${where(r)}`, width - 22)}
-              value={total > 0 ? r.tokens / total : 0}
-              valueText={`~${kTokens(r.tokens)} tokens (${Math.round((r.tokens / Math.max(total, 1)) * 100)}%)`}
-            />
-          ))
-        )}
+        <Box marginTop={1} flexWrap="wrap">
+          {stat(String(stats.caught), stats.caught === 1 ? 'repeat caught' : 'repeats caught')}
+          {stat(String(stats.made), stats.made === 1 ? 'script written' : 'scripts written')}
+          {stat(String(stats.runs), stats.runs === 1 ? 'script run' : 'script runs')}
+          {stat(`~${kTokens(stats.tokensOnRepeats)}`, 'tokens redone by hand')}
+        </Box>
 
-        <Text> </Text>
-        <Text bold>Repeats caught</Text>
-        {repeats.length === 0 ? (
-          <Text dimColor>Nothing repeated yet.</Text>
-        ) : (
-          repeats.map(r => (
-            <Box flexDirection="column">
-              <Text>
-                {r.label}: {r.count} different item{r.count === 1 ? '' : 's'} {where(r)}, {timeOf(r.firstAt)}
-                {r.lastAt - r.firstAt > 60_000 ? `–${timeOf(r.lastAt)}` : ''}
-              </Text>
-              <Text dimColor>  → {outcomeText(r)}</Text>
-              {r.examples.map(x => (
-                <Text dimColor>    {clip(x, width - 4)}</Text>
-              ))}
-            </Box>
-          ))
-        )}
+        {heading('Where the tokens went')}
+          {byTokens.length === 0 ? (
+            <Text dimColor>Nothing yet: the first item of each kind is free.</Text>
+          ) : (
+            byTokens.map(r => (
+              <Progress
+                label={clip(r.label, Math.max(12, width - 18))}
+                value={total > 0 ? r.tokens / total : 0}
+                valueText={`~${kTokens(r.tokens)} · ${percent(r.tokens)}`}
+                color={r.outcome === 'script' || r.outcome === 'pointed' ? 'success' : 'warning'}
+              />
+            ))
+          )}
 
-        <Text> </Text>
-        <Text bold>Scripts</Text>
-        {scripts.length === 0 ? (
-          <Text dimColor>
-            No scripts written or run this session. General tools go in {SHARED_DIR}/, this project's own in {SCRIPTS_DIR}/.
-          </Text>
-        ) : (
-          scripts.map(s => (
-            <Box flexDirection="column">
-              <Text>
-                {s.path} ({s.isShared ? 'shared library' : 'this project'}): {s.isMade ? 'written this session' : 'from the library'}
-                {s.runs > 0 ? `, ran ${s.runs}×` : ', not run yet'}
-              </Text>
-              <Text dimColor>
-                {'  '}
-                {info[s.path]?.about ?? `no description yet: it has no line in ${s.isShared ? SHARED_INDEX : INDEX_FILE} and no header comment`}
-              </Text>
-              {info[s.path]?.chain && <Text dimColor>  chains: {info[s.path]?.chain}</Text>}
-              {s.tookOver.length > 0 && <Text dimColor>  took over: {s.tookOver.join(', ')}</Text>}
-            </Box>
-          ))
-        )}
+        {heading('Repeated steps')}
+          {repeats.length === 0 ? (
+            <Text dimColor>Nothing repeated yet.</Text>
+          ) : (
+            repeats.map(r => {
+              const outcome = outcomeOf(r)
+              return (
+                <Box flexDirection="column" marginTop={1}>
+                  <Text bold mono>
+                    {clip(r.label, width)}
+                  </Text>
+                  <Text dimColor>
+                    {r.count} different item{r.count === 1 ? '' : 's'} {who(r)} · {span(r)}
+                  </Text>
+                  <Text color={outcome.color}>{outcome.text}</Text>
+                  {r.examples.map((x, i) => (
+                    <Text dimColor mono>
+                      {i === 0 ? 'e.g. ' : '     '}
+                      {clip(exampleText(x, memory.home), width - 5)}
+                    </Text>
+                  ))}
+                </Box>
+              )
+            })
+          )}
+
+        {heading('Scripts')}
+          {scripts.length === 0 ? (
+            <Text dimColor>
+              None written or run yet. General tools go in {SHARED_DIR}/, this project's own in {SCRIPTS_DIR}/.
+            </Text>
+          ) : (
+            scripts.map(s => (
+              <Box flexDirection="column" marginTop={1}>
+                <Text bold mono>
+                  {s.path.split('/').pop()}
+                </Text>
+                <Text dimColor>
+                  {s.isShared ? 'Shared library' : 'This project'} · {s.isMade ? 'written this session' : 'from the library'} ·{' '}
+                  {s.runs > 0 ? `ran ${s.runs}×` : 'not run yet'}
+                </Text>
+                <Text>
+                  {info[s.path]?.about ?? `No description yet: add a line to ${s.isShared ? SHARED_INDEX : INDEX_FILE} or a header comment.`}
+                </Text>
+                {info[s.path]?.chain && <Text dimColor>Chains: {info[s.path]?.chain}</Text>}
+                {s.tookOver.length > 0 && <Text color="success">Took over: {s.tookOver.join(', ')}</Text>}
+              </Box>
+            ))
+          )}
       </Box>
     )
   })

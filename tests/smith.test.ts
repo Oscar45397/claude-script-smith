@@ -329,16 +329,26 @@ describe('the details pane', () => {
     for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
       const ui = await $.ui.mount({ ...PANE, surface })
       expect(await ui.find({ type: 'Text', text: /Where the tokens went/ })).toBeDefined()
-      expect(await ui.find({ type: 'Text', text: /yt-dlp: 5 different items by Claude/ })).toBeDefined()
-      expect(await ui.find({ type: 'Text', text: /download_audio\.sh took it over/ })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: /5 different items by Claude/ })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: /Taken over by download_audio\.sh/ })).toBeDefined()
       expect(await ui.find({ type: 'Text', text: /yt-dlp -x https:\/\/youtu\.be\/clip0/ })).toBeDefined()
-      expect(await ui.find({ type: 'Text', text: /written this session, ran 1×/ })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: /written this session · ran 1×/ })).toBeDefined()
       expect(await ui.find({ type: 'Text', text: /downloads the audio of every link/ })).toBeDefined()
-      expect(await ui.find({ type: 'Text', text: /took over: yt-dlp/ })).toBeDefined()
-      expect(await ui.find({ type: 'Text', text: /whisper: 2 different items by Claude/ })).toBeDefined()
-      expect(await ui.find({ type: 'Text', text: /not nudged yet/ })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: /Took over: yt-dlp/ })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: /2 different items by Claude/ })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: /Not nudged yet/ })).toBeDefined()
       await ui.unmount()
     }
+  })
+
+  test('examples read without the cd in front and with home as ~', async ($, on) => {
+    engine(on)
+    await start($)
+    for (let i = 0; i < 4; i += 1) await bash($, `cd ${HOME}/proj/tools && ffmpeg -i clip${i}.mov out${i}.mp4`)
+    const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+    expect(await ui.find({ type: 'Text', text: /^e\.g\. ffmpeg -i clip0\.mov/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /cd \/home/ })).toBeUndefined()
+    await ui.unmount()
   })
 
   test('closes with its Close button or /scripts close', async ($, on) => {
@@ -374,7 +384,7 @@ describe('the details pane', () => {
     await start($)
     const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
     expect(await ui.find({ type: 'Text', text: /Nothing repeated yet/ })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: /No scripts written or run this session/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /None written or run yet/ })).toBeDefined()
     await ui.unmount()
   })
 
@@ -465,9 +475,10 @@ describe('the shared library', () => {
     await $.tool.call({ tool: 'Write', file_path: `${SHARED}/download_audio.sh`, content: '#!/bin/bash' })
 
     const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
-    expect(await ui.find({ type: 'Text', text: /~\/\.claude\/scripts\/download_audio\.sh \(shared library\): written this session/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /^download_audio\.sh$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /Shared library · written this session/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /audio from links/ })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: /chains: links → \.mp3 files/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /Chains: links → \.mp3 files/ })).toBeDefined()
     await ui.unmount()
   })
 
@@ -488,6 +499,13 @@ describe('here-documents and prose', () => {
     expect(readBash('cat <<< "~/.claude/scripts/x.sh"; ls').scriptRun).toBeUndefined()
     expect(readBash('bash .claude/scripts/convert.sh in.txt').scriptRun).toBe('.claude/scripts/convert.sh')
     expect(readBash('python3 "~/.claude/scripts/fetch.py" urls.txt').scriptRun).toBe('~/.claude/scripts/fetch.py')
+  })
+
+  test('inline code and stray lines of quoted code are not steps of a job', () => {
+    expect(readBash("cd ~/x && python3 - <<'EOF'\nprint(1)\nEOF").signature).toBeUndefined()
+    expect(readBash("python3 <<'EOF'\nprint(1)\nEOF").signature).toBeUndefined()
+    expect(readBash('python3 -c "import os\nprint(c_path)"').signature).toBeUndefined()
+    expect(readBash('python3 convert.py a.mp4').signature?.label).toBe('python3 convert.py')
   })
 
   test('only a file in a library is a script', () => {

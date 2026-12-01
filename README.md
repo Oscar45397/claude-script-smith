@@ -79,12 +79,30 @@ So `bash ~/.claude/scripts/download_audio.sh links.txt --print-outputs | python3
 | `/scripts forget shared` | Forget the shared library's links (the script files stay) |
 | `/scripts reset` | Reset this session's stats |
 
+## Overlay add-on
+
+With the [claude-overlay](https://github.com/Oscar45397/claude-overlay) desktop panel running, script-smith adds a **Script library** card under it: how many scripts the shared (`~/.claude/scripts/`) and project libraries hold, the three newest with what each does (from `INDEX.md`, newest by file time), and this session's made, runs and repeats caught. It uses the overlay's add-on files (`~/.claude/overlay/addons/script-smith.json`, see its `docs/ADDONS.md`), needs nothing installed, and does nothing when the overlay folder is not there.
+
+- **Starts and stops with the session**: the card is written when a session starts and after each of Claude's turns, with a 30 minute lifetime, and taken down when the session ends. Several sessions share the one card; whichever wrote last wins.
+- **The band stays away while the card shows.** The line above the prompt (`🛠 Scripts: …`, and the "nudges are off" line) is not drawn while the overlay is running (its `state.json` was written in the last 2 minutes) and the card was written. If `state.json` is missing, broken or old, or the card was not written, the band is drawn as before. The overlay does not tell add-ons when a card is switched off in its settings, so then the band stays hidden: set **Prompt band** to Show.
+- **Settings in the overlay** (Settings > Add-ons > Script library):
+
+  | Overlay setting | Choices | Is |
+  | --- | --- | --- |
+  | Script nudges | Off, Nudge, Strict | `/scripts off`, `nudge`, `strict` |
+  | Nudge after | 3, 4, 6, 8, 12 steps | `/scripts threshold <n>` |
+  | Library shown | Both, Shared, This project | what the card counts |
+  | Prompt band | Hide, Show | whether the band hides while the card shows (default Hide) |
+
+- **Which setting wins**: the latest change. While the overlay is running, a choice made in its settings is applied (and stored like a `/scripts` change) the next time the card updates, within a turn. A `/scripts` command is written back to the overlay's `script-smith.settings.json`, so the panel shows it. At the start of a session the overlay's saved choices apply when the overlay is running; with the overlay closed its file is ignored and the stored `/scripts` settings stand, then the built-in defaults (nudge, threshold 4). A threshold set with `/scripts` that is not one of the overlay's choices (say 7) stays in force and shows as the overlay's default.
+
 ## Files
 
 - `hooks/register.tsx`: the hooks (system prompt, prompts, tool calls, the builder, the band, the details pane, `/scripts`)
 - `hooks/detect.ts`: tool-call signatures, bulk-request signals, thresholds, script descriptions, library paths
 - `hooks/prompts.ts`: the system-prompt rule, the libraries, the chaining contract, the nudges and the builder's instructions
-- `tests/smith.test.ts`: run with `claude plugin test .`
+- `hooks/card.ts`, `hooks/overlay.tsx`: the overlay add-on card, its settings and the band check
+- `tests/smith.test.ts`, `tests/overlay.test.ts`: run with `claude plugin test .`
 
 ## License
 
