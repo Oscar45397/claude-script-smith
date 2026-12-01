@@ -1,6 +1,6 @@
 {
   "name": "script-smith",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "description": "Spots when Claude repeats the same step many times (downloads, transcripts, conversions, scraping, the same edit across files) and has it write reusable, chainable local scripts instead: general tools in a shared ~/.claude/scripts library every project uses, project-specific ones in .claude/scripts/. The work runs fast and reliably without spending tokens per item.",
   "license": "MIT",
   "types": "./types/index.d.ts"
