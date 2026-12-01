@@ -150,7 +150,8 @@ function programOf(segment: string): { program: string; args: string[] } | null 
 
 function programFrom(word: string, args: string[]): { program: string; args: string[] } | null {
   const program = baseName(word.replace(/^\$\(|^`/, ''))
-  if (!program || /^[-$({]/.test(program) || program.includes('=')) return null
+  // A command name: a stray line of quoted code (`print(c_path)`) is not one.
+  if (!/^[A-Za-z0-9_][\w.+@-]*$/.test(program)) return null
   return { program, args }
 }
 
@@ -182,8 +183,8 @@ export function readBash(command: string): BashReading {
     let label = p.program
     if (INTERPRETERS.has(p.program)) {
       const file = p.args.find(a => !a.startsWith('-'))
-      // `python -c` and friends are one-off code, not a step of a job.
-      if (!file || p.args.includes('-c') || p.args.includes('-e')) continue
+      // `python -c`, `python - <<EOF` and friends are one-off code, not a step of a job.
+      if (!file || file.startsWith('<') || p.args.includes('-c') || p.args.includes('-e')) continue
       label = `${p.program} ${baseName(file)}`
     } else if (SUBCOMMANDS.has(p.program)) {
       const sub = p.args.filter(a => !a.startsWith('-')).slice(0, p.program === 'npx' ? 1 : 2)
